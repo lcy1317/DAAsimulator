@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+.venv/
+.mplcache/
+/MathWorks/
+.pytest_cache/
+results/
+result/
+*.log
+*.mat
+*.csv
+*.png
+*.eps
+*.pdf
+*.fig
+*.asv
+
+# Keep figure generators and reproduction files local.
+/fig[0-9]*/
+/plot_paper.m
+/scripts/reproduce.py
+/README.paper.md
+/tests/test_paper.py

@@ -1,0 +1,6 @@
+# Tested on CPython 3.12
+numpy==1.26.4
+scipy==1.13.1
+pandas==2.2.2
+matplotlib==3.9.2
+six>=1.16
