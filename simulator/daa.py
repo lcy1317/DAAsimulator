@@ -60,6 +60,14 @@ class ASERTDAA(DAA):
         factor = min(max(factor, self.min_factor), self.max_factor)
         return float(difficulty * factor)
 
+    def next_difficulties(self, difficulty, block_interval, tau: float):
+        """Same update as next_difficulty for independent NumPy paths."""
+        import numpy as np
+        _require_positive(tau, "tau")
+        _require_positive(self.tau_half, "tau_half")
+        factor = np.exp2((tau - block_interval) / self.tau_half)
+        return difficulty * np.clip(factor, self.min_factor, self.max_factor)
+
 
 @dataclass
 class EpochDAA(DAA):
@@ -202,6 +210,18 @@ class EMADAA(DAA):
             factor = 1.0 / error_term
         factor = _clip(float(factor), float(self.min_factor), float(self.max_factor))
         return float(difficulty * factor)
+
+    def next_difficulties(self, difficulty, block_interval, tau: float):
+        """Vectorized counterpart of the per-block EMA update."""
+        import numpy as np
+        if self.window <= 1:
+            raise ValueError("window must be greater than 1.")
+        _require_positive(tau, "tau")
+        dt = np.clip(block_interval, self.min_solvetime_factor * tau, self.max_solvetime_factor * tau)
+        denominator = 1 + dt / (tau * self.window) - 1 / self.window
+        factor = np.divide(1., denominator, out=np.full_like(denominator, self.max_factor),
+                           where=denominator > 0)
+        return difficulty * np.clip(factor, self.min_factor, self.max_factor)
 
 
 @dataclass

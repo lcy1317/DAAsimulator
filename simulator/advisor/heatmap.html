@@ -1,0 +1,151 @@
+<style>
+#map-image[hidden]{display:none}
+.maphead{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}
+.maphead select{padding:7px 12px;background:#fff;color:#153e4e;border:1px solid #a2bdc3;border-radius:6px;margin-left:6px}
+.mapbody{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(330px,1fr);gap:20px;align-items:center}
+#tiles{display:block;width:100%;max-width:650px;margin:auto;font:11px 'Segoe UI',sans-serif;fill:#405f70}
+#tiles [role=button]{cursor:pointer;outline:none}
+#tiles [aria-pressed=true] rect{stroke:#e6ad30;stroke-width:2.7}
+#tiles [role=button]:focus-visible rect,#tiles [role=button]:hover rect{stroke:#172f43;stroke-width:2.7}
+#tiles text{pointer-events:none}
+#inspector{background:#eff6f6;border-radius:10px;padding:16px 19px;font-variant-numeric:tabular-nums}
+#inspector h3{font-size:22px;margin-bottom:0}
+#metrics{display:grid;grid-template-columns:1fr auto;margin:12px 0 0;gap:4px 8px;font-size:14px}
+#metrics dd{margin:0;font-weight:600;text-align:right}
+#gradient{height:12px;border-radius:3px;margin:14px 0 2px}
+#ticks{display:flex;justify-content:space-between;color:#4b6773;font-size:13px;position:relative}
+#ticks span:nth-child(2){position:absolute;left:50%;transform:translateX(-50%)}
+#choices{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 10px}
+#choices button{padding:6px 10px;margin:0;background:#e8f1f1;font-size:14px}
+#choices button[aria-pressed=true]{background:#0b7366}
+#inspector.loss h3{color:#9d352a}
+@media(max-width:870px){.mapbody{grid-template-columns:1fr;gap:8px}}
+@media print{#explorer{display:none}#map-image{display:block!important}}
+</style>
+<div id="explorer" hidden>
+<div class="maphead"><h3>Restart and exit thresholds</h3>
+<label for="load">Added hash rate <select id="load"></select></label></div>
+<p>Choose a hash rate, then hover over a cell to preview it. Click to keep a pair selected.
+Thresholds use the implied hash rate D/τ after each block.</p>
+<div class="mapbody">
+<svg viewBox="0 0 586 566" id="tiles" role="group" aria-label="Pulse net income by restart and exit threshold"></svg>
+<div>
+<div id="inspector" aria-live="polite">
+<small id="pair"></small><h3 id="net"></h3><small id="margin"></small>
+<dl id="metrics"></dl></div>
+<div id="gradient"></div><div id="ticks"></div>
+<p><b id="top-label"></b></p><div id="choices"></div>
+<small id="reference"></small>
+</div></div>
+<small>★ Best positive pulse at this load &nbsp; · &nbsp; ● Within 1% of that return &nbsp; · &nbsp; Gray means too few cycles.
+White cells have restart ≥ exit. The color scale updates with the load. All rates include idle time.</small>
+</div>
+<script>
+(() => {
+  const el = id => document.getElementById(id);
+  const data = JSON.parse(el('grid-data').textContent);
+  const load = el('load'), svg = el('tiles');
+  const fmt = x => Math.abs(x) >= 1e7 || (x && Math.abs(x) < .0001) ? x.toExponential(4)
+    : x.toLocaleString('en-US', Math.abs(x) < 1 ? {maximumSignificantDigits:4} : {maximumFractionDigits:2});
+  data.layers.forEach((l,i) => load.add(new Option(fmt(l.mh)+' MH/s', i)));
+  load.value = data.default;
+
+  function draw() {
+    const layer = data.layers[load.value];
+    const {levels, labels, unit, cells, top, lo, hi} = layer;
+    const n = levels.length-1, size = 477/n;
+    const label = v => labels[levels.indexOf(v)];
+    const pair = c => label(c.entry)+' / '+label(c.exit);
+    const x = v => 83 + levels.indexOf(v)*size;
+    const y = v => 12 + (n-levels.indexOf(v))*size;
+    const tiles = new Map();
+    let pinned;
+    svg.replaceChildren();
+    el('choices').replaceChildren();
+    el('top-label').textContent = top.length ? 'Top pulse pairs · restart / exit ('+unit+')' : 'No eligible pulse settings';
+    el('reference').textContent = 'Always on at this load earns '+fmt(layer.always)+' USD/h. Staying idle earns 0 USD/h.';
+    el('gradient').style.background = lo===hi ? '#dae1e6' : 'linear-gradient(to right,'+layer.gradient.join(',')+')';
+    el('ticks').innerHTML = '<span>'+fmt(lo)+' USD/h</span><span>'+(lo<0 && hi>0?'0':'')+'</span><span>'+fmt(hi)+' USD/h</span>';
+
+    function show(c) {
+      el('metrics').replaceChildren();
+      el('inspector').classList.toggle('loss', !!c && c.net_h<0);
+      if (!c) {
+        el('pair').textContent = 'Too few complete cycles';
+        el('net').textContent = 'Estimate unavailable';
+        el('margin').textContent = 'Compare the continuous and idle alternatives.';
+        return;
+      }
+      el('pair').textContent = 'Restart below '+label(c.entry)+'   /   Exit at or above '+label(c.exit)+' '+unit;
+      el('net').textContent = fmt(c.net_h)+' USD/h net';
+      el('margin').textContent = 'Approx. 95% Monte Carlo error ± '+fmt(c.half95)+' USD/h';
+      const metrics = [
+        ['Net per MH/s',fmt(c.net_per_mh_h)+' USD/h'],
+        ['Mean active time',fmt(c.on_min)+' min'],['Mean wait',fmt(c.wait_min)+' min'],
+        ['Active share',fmt(c.duty*100)+'%'],['Starts per hour',fmt(c.starts_h)],
+        ['Change vs. always on',fmt(c.net_h-layer.always)+' USD/h']
+      ];
+      el('metrics').innerHTML = metrics.map(([k,v])=>'<dt>'+k+'</dt><dd>'+v+'</dd>').join('');
+    }
+    function pin(c) {
+      pinned=c;
+      for (const [row,node] of tiles) {
+        node.setAttribute('aria-pressed',row===c);
+        node.setAttribute('tabindex',row===c?'0':'-1');
+      }
+      for (const b of el('choices').children) b.setAttribute('aria-pressed',b.textContent===pair(c));
+      show(c);
+    }
+    function add(tag,attrs,text='',parent=svg) {
+      const node=document.createElementNS('http://www.w3.org/2000/svg',tag);
+      for (const [k,v] of Object.entries(attrs)) node.setAttribute(k,v);
+      node.textContent=text;
+      parent.append(node);
+      return node;
+    }
+    for (const c of cells) {
+      const g=add('g',{transform:'translate('+x(c.entry)+' '+y(c.exit)+')'});
+      add('rect',{width:size-1,height:size-1,fill:c.fill},'',g);
+      if (c.net_h===null) continue;
+      if (c.mark) add('text',{x:(size-1)/2,y:size/2+4,'text-anchor':'middle',
+        fill:c.mark==='★'?'#ffcb55':'white','font-size':c.mark==='★'?17:11},c.mark,g);
+      tiles.set(c,g);
+      g.setAttribute('role','button');
+      g.setAttribute('aria-label','Restart below '+label(c.entry)+', exit at '+label(c.exit)+' '+unit+', '+fmt(c.net_h)+' USD per hour');
+      g.onpointerenter=()=>show(c);
+      g.onpointerleave=()=>show(pinned);
+      g.onclick=()=>pin(c);
+      g.onkeydown=e=>{
+        if (e.key==='Enter' || e.key===' ') {e.preventDefault(); pin(c); return;}
+        const delta={ArrowRight:[1,0],ArrowLeft:[-1,0],ArrowUp:[0,1],ArrowDown:[0,-1]}[e.key];
+        if (!delta) return;
+        e.preventDefault();
+        const a=levels.indexOf(c.entry), b=levels.indexOf(c.exit);
+        for (let k=1;k<=n;k++) {
+          const next=cells.find(r=>r.entry===levels[a+k*delta[0]] && r.exit===levels[b+k*delta[1]]);
+          if (tiles.has(next)) {pin(next); tiles.get(next).focus(); break;}
+        }
+      };
+    }
+    for (let i=0;i<n;i++) {
+      add('text',{x:76,y:y(levels[i+1])+size/2+3,'text-anchor':'end'},labels[i+1]);
+      add('text',{transform:'translate('+(x(levels[i])+size/2)+' 500) rotate(-60)','text-anchor':'end'},labels[i]);
+    }
+    add('text',{'text-anchor':'middle',x:320,y:559,'font-size':14},'Restart below ('+unit+')');
+    add('text',{'text-anchor':'middle',transform:'translate(15 252) rotate(-90)','font-size':14},'Exit at or above ('+unit+')');
+    for (const row of top) {
+      const c=cells.find(r=>r.entry===row.entry && r.exit===row.exit);
+      const button=document.createElement('button');
+      button.textContent=pair(c);
+      button.onclick=()=>pin(c);
+      el('choices').append(button);
+      if (!pinned) pinned=c;
+    }
+    if (pinned) pin(pinned); else show(null);
+  }
+  load.onchange=draw;
+  draw();
+  el('explorer').hidden=false;
+  el('map-image').hidden=true;
+})();
+</script>
