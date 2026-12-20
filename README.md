@@ -169,3 +169,7 @@ python -m simulator.search --engine theory --entry-min 100 --entry-max 130 --ent
 ```
 
 Run any command with `--help` to see its parameters.
+
+## License
+
+DAAsimulator is distributed under the [MIT License](LICENSE).
