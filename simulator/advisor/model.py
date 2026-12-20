@@ -6,9 +6,12 @@ import math
 
 import numpy as np
 
-from ..daa import ASERTDAA, EMADAA
+from ..networks import Rule
 from ..pulse import PulseScenario, threshold_strategy
+from .capacity import CAPACITY_FIELDS, analyze_load, validate_budget
+from .cycles import CYCLE_FIELDS, alternatives, check_cycles, cycle_metrics
 from .market import Market
+from .steps import advance, stride
 
 
 @dataclass(frozen=True)
@@ -36,7 +39,13 @@ class Plan:
 
 
 def adjustment(m: Market):
-    return ASERTDAA(m.parameter) if m.daa == "asert" else EMADAA(m.parameter)
+    return Rule(m.daa, m.tau, m.parameter).build(
+        xcb_parent_uncles=m.source.get("xcb_parent_uncles", False))
+
+
+def response_blocks(m):
+    """Scale for the simulation budget and threshold spacing, not a consensus constant."""
+    return m.parameter / m.tau if m.daa in ("asert", "wtema") else m.parameter
 
 
 def break_even(m, p):
@@ -50,6 +59,10 @@ def _uncertainty(samples):
 
 def window(m, p, loads, paths=8192):
     """Start now, stop once at marginal break-even or the wall-clock deadline."""
+    # Rolling histories use memory per path and load. Reuse the same shocks
+    # for successive batches of loads rather than storing every history at once.
+    if m.daa in ("monero", "lwma", "digishield") and len(loads) > 1:
+        return [window(m, p, [h], paths)[0] for h in loads]
     rng = np.random.default_rng(np.random.SeedSequence([p.seed, 0]))
     daa = adjustment(m)
     limit = p.minutes * 60
@@ -89,11 +102,14 @@ def window(m, p, loads, paths=8192):
 
 def grid(m, loads):
     """Use a noise-scale floor so small miners still have distinct thresholds."""
-    response = m.parameter / m.tau if m.daa == "asert" else m.parameter
+    response = response_blocks(m)
+    scale = adjustment(m).threshold_scale(m.tau)
     noise = m.background / math.sqrt(2 * max(1, response))
+    divisions = 20 if m.daa in ("asert", "ema", "bitcoin", "epoch") else 8
     for h in loads:
         yield (h, 0., 0.)  # continuous mining
-        levels = m.background + max(h, noise) * np.r_[-0.6, -0.3, np.arange(21) / 20]
+        offsets = np.r_[-0.6, -0.3, np.arange(divisions + 1) / divisions]
+        levels = scale * (m.background + max(h, noise) * offsets)
         levels = levels[levels > 0]
         for i, low in enumerate(levels):
             for high in levels[i + 1:]:
@@ -128,7 +144,8 @@ def check_asert(m, p, best):
         return {"status": "unresolved"}
     return {"status": "checked", "net_h_480": rates[0], "net_h_960": rates[1],
             "on_min": row["active_time_minutes"], "wait_min": row["idle_time_minutes"],
-            "in_interval": bool(abs(rates[1] - best["net_h"]) <= best["half95"])}
+            "in_interval": (bool(abs(rates[1] - best["net_h"]) <= best["half95"])
+                            if best["half95"] is not None else None)}
 
 
 def example_path(m, p, best):
@@ -168,17 +185,18 @@ def first_switch(m, p, best, paths=4096):
     daa = adjustment(m)
     q = np.full(paths, float(m.current))
     elapsed = np.zeros_like(q)
-    pending = np.arange(paths)
+    # Keep path identities fixed even as some paths finish. Stateful DAAs
+    # need the corresponding timestamp and work history at every update.
+    pending = np.ones(paths, dtype=bool)
     for _ in range(10000):
-        dt = rng.standard_exponential(pending.size) * m.tau * q / network
-        elapsed[pending] += dt
+        dt = rng.standard_exponential(paths) * m.tau * q / network
+        elapsed[pending] += dt[pending]
         q = daa.next_difficulties(q * m.tau, dt, m.tau) / m.tau
-        keep = q < best["exit"] if active else q >= best["entry"]
-        pending, q = pending[keep], q[keep]
-        if pending.size == 0:
+        pending &= q < best["exit"] if active else q >= best["entry"]
+        if not pending.any():
             break
-    return dict(active=bool(active), paths=paths, censored=int(pending.size),
-                mean_minutes=float(elapsed.mean() / 60) if not pending.size else None)
+    return dict(active=bool(active), paths=paths, censored=int(pending.sum()),
+                mean_minutes=float(elapsed.mean() / 60) if not pending.any() else None)
 
 
 def evaluate(m, p, candidates, *, paths, warmup, blocks, stream):
@@ -193,17 +211,16 @@ def evaluate(m, p, candidates, *, paths, warmup, blocks, stream):
     daa = adjustment(m)
     q = np.full((paths, len(h)), float(m.current))
     active = always | (q < low)
-    total, powered, mined, starts, exits = (np.zeros_like(q) for _ in range(5))
-    for step in range(warmup + blocks):
-        dt = rng.standard_exponential((paths, 1)) * m.tau * q / (m.background + h * active)
-        q = daa.next_difficulties(q * m.tau, dt, m.tau) / m.tau
+    total, powered, mined, starts = (np.zeros_like(q) for _ in range(4))
+    batch = stride(daa, warmup, blocks)
+    for step in range(0, warmup + blocks, batch):
+        dt, q = advance(daa, rng, q, m.background + h * active, m.tau, batch)
         following = always | np.where(active, q < high, q < low)
         if step >= warmup:
             total += dt
             powered += dt * active
-            mined += active
+            mined += batch * active
             starts += following & ~active
-            exits += active & ~following
         active = following
 
     hours = total / 3600
@@ -218,7 +235,7 @@ def evaluate(m, p, candidates, *, paths, warmup, blocks, stream):
     rows = []
     for i, (size, lo, hi) in enumerate(candidates):
         # Exclude poorly sampled policies which could otherwise look like a free hold.
-        cycles = int(np.minimum(starts[:, i], exits[:, i]).sum())
+        cycles = int(np.maximum(starts[:, i] - 1, 0).sum())
         if not always[i] and cycles < 3 * paths:
             continue
         g = gross[:, i].sum() / elapsed[i]
@@ -243,27 +260,73 @@ def evaluate(m, p, candidates, *, paths, warmup, blocks, stream):
     return rows
 
 
-def recommend(m: Market, p: Plan):
-    loads = p.capacity * np.arange(1, p.steps + 1) / p.steps
-    response = m.parameter / m.tau if m.daa == "asert" else m.parameter
+def _simulated_groups(m, p, loads, paths, warmup, blocks):
+    # Small grids for slow controllers can share one vectorized time loop.
+    # Limit history-bearing batches to keep memory bounded.
+    batch = 6 if m.daa in ("qpow", "cryptore", "wtema", "monero", "lwma", "digishield") else 1
+    for i in range(0, len(loads), batch):
+        subset = loads[i:i + batch]
+        candidates = list(grid(m, subset))
+        rows = evaluate(m, p, candidates, paths=paths, warmup=warmup, blocks=blocks, stream=2)
+        for h in subset:
+            yield ([row for row in rows if row["mh"] == h],
+                   [(lo, hi) for size, lo, hi in candidates if size == h and hi > 0])
+
+
+def recommend(m: Market, p: Plan, threshold_grid=None, *, loads=None, effective_budget=None,
+              capacity_step=None):
+    validate_budget(effective_budget)
+    if capacity_step is not None:
+        if m.daa != "asert" or loads is not None or threshold_grid is not None:
+            raise ValueError("--capacity-step requires ASERT at one fixed --capacity without --loads or --threshold-grid.")
+        from .asert_grid import capacity_grid, capacity_levels
+        levels = capacity_levels(m.background, p.capacity, capacity_step)
+        loads = [p.capacity]
+    if loads is None:
+        loads = p.capacity * np.arange(1, p.steps + 1) / p.steps
+    else:
+        loads = np.sort(np.asarray(loads, dtype=float))
+        if (not 1 <= len(loads) <= 50 or not np.isfinite(loads).all() or loads[0] <= 0
+                or loads[-1] > p.capacity or np.any(np.diff(loads) <= 0)):
+            raise ValueError("Use 1 to 50 distinct positive loads no greater than capacity.")
+    response = response_blocks(m)
     warmup = max(512, math.ceil(8 * response))
     steps = max(2000, math.ceil(14 * response))
     if steps > 100000 or p.minutes * 60 / m.tau > 50000:
         raise ValueError("The requested time scale exceeds this advisor's simulation budget.")
+    if threshold_grid is not None and m.daa != "asert":
+        raise ValueError("--threshold-grid requires ASERT. Omit it to simulate this DAA.")
     single = window(m, p, loads)
-    # Give every heatmap cell the same precision as the recommendation. Each load
-    # reuses the same block shocks, so changing the batch size cannot change a cell.
     paths, blocks = 64, steps * 4
-    best_by_load, finalists, heatmap = [], [], []
-    fields = ("net_h", "half95", "net_per_mh_h", "on_min", "wait_min", "duty", "starts_h", "cycles")
+    if m.daa in ("bitcoin", "epoch"):
+        warmup = math.ceil(warmup / m.parameter) * int(m.parameter)
+        blocks = max(64, math.ceil(blocks / m.parameter)) * int(m.parameter)
+    elif m.daa not in ("asert", "ema"):
+        paths, blocks = 24, max(8000, math.ceil(24 * response))
+    best_by_load, finalists, heatmap, picks = [], [], [], []
+    capacity, references = [], []
+    fields = ("net_h", "half95", "gross_per_mh_h", "net_per_mh_h", "on_min", "wait_min",
+              "duty", "starts_h", "cycles", *CYCLE_FIELDS, *CAPACITY_FIELDS)
+    if capacity_step is not None:
+        groups = capacity_grid(m, p, levels)
+    elif threshold_grid is not None:
+        from .asert_grid import stationary_grid
+        groups = iter(stationary_grid(m, p, loads, *threshold_grid))
+    else:
+        groups = _simulated_groups(m, p, loads, paths, warmup, blocks)
     eligible = 0
     for h in loads:
-        candidates = list(grid(m, [h]))
-        group = evaluate(m, p, candidates, paths=paths, warmup=warmup, blocks=blocks, stream=2)
+        group, pairs = next(groups)
         eligible += len(group)
-        baseline = group[0]  # grid always emits continuous mining first
+        baseline = group[0]
         pulses = {(x["entry"], x["exit"]): x for x in group[1:]}
-        for _, low, high in candidates[1:]:
+        for row in pulses.values():
+            row.update(cycle_metrics(row))
+        summary, choices = analyze_load(m, p, baseline, pulses.values(), effective_budget)
+        capacity.append(summary)
+        references.extend(choices)
+        picks.extend(alternatives(pulses.values(), baseline["net_h"]))
+        for low, high in pairs:
             row = pulses.get((low, high), {})
             heatmap.append(dict(mh=float(h), entry=float(low), exit=float(high),
                                 **{key: row.get(key) for key in fields}))
@@ -274,6 +337,21 @@ def recommend(m: Market, p: Plan):
     best = max(best_by_load, key=lambda x: x["net_h"])
     if best["net_h"] <= 0:
         best = None
+    elif best["mode"] == "always":
+        for pick in picks:
+            pick["status"] = "comparison"
+    # Validate the A/B recommendations and the capacity boundary on independent
+    # paths. Reuse replay outcomes when two roles select the same threshold pair.
+    def key(row):
+        return row["mh"], row["entry"], row["exit"]
+    replay = {key(row): row for row in picks}
+    for row in references:
+        replay.setdefault(key(row), row)
+    check_cycles(m, p, adjustment(m), list(replay.values()), warmup=warmup, blocks=blocks, paths=paths)
+    for row in references:
+        match = replay[key(row)]
+        row.update({k: match[k] for k in ("loss_cycles", "solo_loss_pct", "share_loss_pct",
+                                         "replay_net_h", "replay_half95")})
     short = max(single, key=lambda x: x["net"])
     # Waiting is a real alternative and incurs no active or startup cost.
     return dict(market=asdict(m), plan=asdict(p), break_even=break_even(m, p),
@@ -283,7 +361,11 @@ def recommend(m: Market, p: Plan):
                 first_switch=first_switch(m, p, best),
                 continuous=max((x for x in finalists if x["mode"] == "always"),
                                key=lambda x: x["net_h"]),
-                finalists=finalists, heatmap=heatmap,
+                finalists=finalists, heatmap=heatmap, recommendations=picks,
+                capacity=capacity, capacity_choices=references,
                 sampling=dict(window_paths=8192, warmup=warmup, grid_points=len(heatmap) + len(loads),
+                              loads=loads.tolist(), capacity_step=capacity_step,
+                              integration_nodes=4002 if capacity_step is not None else None,
+                              threshold_grid=list(threshold_grid) if threshold_grid is not None else None,
                               eligible=eligible, final_paths=paths, final_blocks=blocks,
                               final_points=len(finalists)))

@@ -9,6 +9,32 @@
 - 统一使用 `eq_hash = D / tau` 作为外部阈值口径
 - 输出周期收益、净收益、active/idle 周期和绘图轨迹
 
+## 选择网络或自定义算法
+
+在 DAAsimulator 根目录运行以下命令。`simulator.main` 用于逐块实验，`simulator.advisor` 使用同一组预设生成英文收益报告、H_in / H_out 表和热力图。
+
+```bash
+python -m simulator.main --list-networks
+python -m simulator.main --network quantus --reps 4 --blocks 50000 -j 2 --csv
+python -m simulator.main --daa wtema --tau 194 --wtema-half-life 604800 --reps 2 --blocks 50000 -j 1
+python -m simulator.advisor --network bitcoin --background 100 --current 100 --reward-usd 100 --capacity 80 --loads 40 80 --pool-pct 2 --unit-cost 3 --minutes 30 --out results/advisor/bitcoin-example
+```
+
+| `--network` | 算法 | 间隔 | 关键参数 |
+|---|---|---:|---|
+| `quantus` | QPoW | 12 s | 10 s 分档，最短计时 500 ms，难度增量除数 2,048 |
+| `pearl` | WTEMA | 194 s | 时间常数 604,800 s，每块更新目标值 |
+| `bitcoin` / `btc` | Bitcoin 周期调整 | 600 s | 每 2,016 块按首尾时间戳之差调整，跨度为 2,015 个间隔，比例限制为 0.25 到 4 |
+| `monero` / `xmr` | Monero 滑动窗口 | 120 s | 滞后 15 块，窗口 720，两端各裁剪 60，实际跨度 599 个间隔 |
+| `kryvon` | ASERT | 60 s | 从高度 10,626 起的规则，半衰期 1,800 s |
+| `xcb` / `core` | Cryptore | 7 s 参考值 | 5 s 分档，除数 2,048，默认父块无叔块。`--xcb-parent-uncles` 模拟每个父块都包含叔块 |
+| `bch` | ASERT | 600 s | 半衰期 172,800 s |
+
+- `--network` 自动设置算法和间隔。要修改参数，请单独使用 `--daa`、`--tau` 和对应选项。原通用 `epoch` 默认统计 2,016 个间隔。其余原有算法为 `asert`、`ema`、`lwma`（别名 `lwma-v2`）及 `digishield`。详见[参数与源码](../README.md#network-rules-and-sources)。
+- 预设使用公开代码中的难度规则，收益示例中的算力和美元数据均为假设值。`--network bch` 读取手动输入，`--project bch` 才请求 BCH 实时数据。`--snapshot` 可离线回放保存的市场参数。`--threshold-grid` 仅用于 ASERT 稳态积分，其他算法默认使用蒙特卡洛网格。
+- 仿真以单调递增的连续时间采样，在每个块完成后更新下一块的难度。Bitcoin 从周期起点开始，Monero 按初始难度和目标间隔填充历史。Bitcoin 和 Pearl 省略紧凑目标舍入和绝对上限。Kryvon 采用局部锚点。Kryvon 与 XCB 原链使用候选块时间戳，模型将该更新作用于下一块。结果适用于策略比较，不用于校验区块。
+- 当算力单位为 MH/s 时，工作量 `D` 的单位为 MH。选用预设时，默认入场和退出门限分别按背景算力、背景加一半峰值算力对应的感知算力设置。QPoW 与 Cryptore 按分档规则估计该换算关系。背景为 100 MH/s 时，Quantus 默认入场约 120.22 MH/s。手动指定的门限始终按 `D/τ` 解读。检查 `cycle_completion_rate`，无完整周期时不能据此比较周期收益。
+
 ## 快速运行
 
 从仓库根目录运行以下命令。自定义策略示例见[使用说明](../README.md)，ASERT 数值求解见[理论模块](../strategysim/README.md)。

@@ -3,34 +3,23 @@ from __future__ import annotations
 import argparse
 import os
 
-from .daa import SUPPORTED_DAA_NAMES, make_daa
+from .networks import add_rule_arguments, describe, rule_from_args
 from .pulse import PulseMiningSimulator, PulseScenario, trace_records_as_dicts
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="simulator", description="Pulse mining simulator")
-    parser.add_argument("--daa", choices=SUPPORTED_DAA_NAMES, default="asert")
-    parser.add_argument("--tau", type=float, default=60.0)
-    parser.add_argument("--asert-half-life", type=float, default=1800.0)
-    parser.add_argument("--epoch-window", type=int, default=2016)
-    parser.add_argument("--lwma-window", type=int, default=70)
-    parser.add_argument("--lwma-adjust", type=float, default=0.998)
-    parser.add_argument("--lwma-min-lwma-divisor", type=float, default=20.0)
-    parser.add_argument("--lwma-min-solvetime-factor", type=float, default=-7.0)
-    parser.add_argument("--lwma-max-solvetime-factor", type=float, default=7.0)
-    parser.add_argument("--ema-window", type=float, default=10.0)
-    parser.add_argument("--ema-min-factor", type=float, default=1e-6)
-    parser.add_argument("--ema-max-factor", type=float, default=1e6)
-    parser.add_argument("--ema-min-solvetime-factor", type=float, default=0.0)
-    parser.add_argument("--ema-max-solvetime-factor", type=float, default=10.0)
-    parser.add_argument("--digishield-averaging-window", type=int, default=17)
-    parser.add_argument("--digishield-damping-factor", type=float, default=4.0)
-    parser.add_argument("--digishield-max-adjust-up", type=float, default=0.16)
-    parser.add_argument("--digishield-max-adjust-down", type=float, default=0.32)
+    parser = argparse.ArgumentParser(prog="simulator", description="Pulse mining simulator",
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_rule_arguments(parser)
+    for name in ("lwma-adjust", "lwma-min-lwma-divisor", "lwma-min-solvetime-factor",
+                 "lwma-max-solvetime-factor", "ema-min-factor", "ema-max-factor",
+                 "ema-min-solvetime-factor", "ema-max-solvetime-factor",
+                 "digishield-damping-factor", "digishield-max-adjust-up", "digishield-max-adjust-down"):
+        parser.add_argument("--" + name, type=float)
     parser.add_argument("--h-net", type=float, default=100.0)
     parser.add_argument("--h-csp", type=float, default=100.0)
-    parser.add_argument("--entry-eq-hash", type=float, default=100.0)
-    parser.add_argument("--exit-eq-hash", type=float, default=150.0)
+    parser.add_argument("--entry-eq-hash", type=float, help="Starting implied MH/s, also default re-entry")
+    parser.add_argument("--exit-eq-hash", type=float, help="Stop at or above this implied MH/s")
     parser.add_argument("--reentry-eq-hash", type=float, default=None)
     parser.add_argument("--cost-multiplier", type=float, default=1.0)
     parser.add_argument("--reps", type=int, default=1000)
@@ -45,47 +34,47 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-progress", action="store_true")
     parser.add_argument("-j", "--jobs", type=int, default=None, help="Number of parallel processes, default to CPU count")
     parser.add_argument("--csv", action="store_true")
-    parser.add_argument("--output-dir", type=str, default="simulator_results")
+    parser.add_argument("--output-dir", help="CSV directory, relative to simulator/results or absolute")
     return parser
 
 
-def _make_daa(args):
-    return make_daa(
-        args.daa,
-        asert_half_life=args.asert_half_life,
-        epoch_window=args.epoch_window,
-        lwma_window=args.lwma_window,
-        lwma_adjust=args.lwma_adjust,
-        lwma_min_lwma_divisor=args.lwma_min_lwma_divisor,
-        lwma_min_solvetime_factor=args.lwma_min_solvetime_factor,
-        lwma_max_solvetime_factor=args.lwma_max_solvetime_factor,
-        ema_window=args.ema_window,
-        ema_min_factor=args.ema_min_factor,
-        ema_max_factor=args.ema_max_factor,
-        ema_min_solvetime_factor=args.ema_min_solvetime_factor,
-        ema_max_solvetime_factor=args.ema_max_solvetime_factor,
-        digishield_averaging_window=args.digishield_averaging_window,
-        digishield_damping_factor=args.digishield_damping_factor,
-        digishield_max_adjust_up=args.digishield_max_adjust_up,
-        digishield_max_adjust_down=args.digishield_max_adjust_down,
-    )
+def _make_daa(args, rule=None):
+    rule = rule or rule_from_args(args)
+    options = {}
+    for name, value in vars(args).items():
+        if value is None or not name.startswith(("lwma_", "ema_", "digishield_")):
+            continue
+        if args.network or not name.startswith(rule.daa + "_"):
+            raise ValueError(f"--{name.replace('_', '-')} requires a matching custom DAA.")
+        options[name] = value
+    return rule.build(xcb_parent_uncles=args.xcb_parent_uncles, **options)
 
 
 def main() -> None:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        rule = rule_from_args(args)
+        daa = _make_daa(args, rule)
+    except ValueError as error:
+        parser.error(str(error))
+    entry, exit_at = 100., 150.
+    if args.network:
+        scale = daa.threshold_scale(rule.tau)
+        entry, exit_at = scale * args.h_net, scale * (args.h_net + args.h_csp / 2)
     scenario = PulseScenario(
         h_net=args.h_net,
         h_csp=args.h_csp,
-        tau=args.tau,
-        entry_eq_hash=args.entry_eq_hash,
-        exit_eq_hash=args.exit_eq_hash,
+        tau=rule.tau,
+        entry_eq_hash=entry if args.entry_eq_hash is None else args.entry_eq_hash,
+        exit_eq_hash=exit_at if args.exit_eq_hash is None else args.exit_eq_hash,
         reentry_eq_hash=args.reentry_eq_hash,
         cost_multiplier=args.cost_multiplier,
         repetitions=args.reps,
         blocks_per_run=args.blocks,
         base_seed=args.seed,
     )
-    simulator = PulseMiningSimulator(scenario, _make_daa(args))
+    simulator = PulseMiningSimulator(scenario, daa)
     summary, records = simulator.run_many(
         trace_limit=args.trace_limit,
         trace_all_repetitions=args.trace_all_reps,
@@ -95,6 +84,8 @@ def main() -> None:
     )
 
     print("\n=== Scenario ===")
+    print(f"network: {args.network or 'custom'}")
+    print(f"daa: {describe(rule.daa, rule.parameter, args.xcb_parent_uncles)}")
     for key, value in simulator.scenario_report().items():
         print(f"{key}: {value}")
 
@@ -102,11 +93,14 @@ def main() -> None:
     for metric, stats in summary.metrics.items():
         print(f"{metric}: mean={stats.mean}, std={stats.std}, ci95=[{stats.ci95_low}, {stats.ci95_high}]")
     print(f"cycle_completion_rate: {summary.completion_rate}")
+    if not summary.completion_rate:
+        print("No complete cycles. Cycle averages are unavailable. Check implied entry and "
+              "exit thresholds or increase --blocks.")
 
     if args.csv:
         import pandas as pd
 
-        output_dir = args.output_dir
+        output_dir = args.output_dir or args.network or "simulator_results"
         if not os.path.isabs(output_dir):
             output_dir = os.path.join(os.path.dirname(__file__), "results", output_dir)
         os.makedirs(output_dir, exist_ok=True)

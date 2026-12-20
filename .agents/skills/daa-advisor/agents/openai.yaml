@@ -1,4 +1,0 @@
-interface:
-  display_name: "DAA Mining Advisor"
-  short_description: "Compare mining returns and explore restart and exit thresholds"
-  default_prompt: "Use $daa-advisor to estimate mining returns, compare hash rates, and show a restart and exit threshold heatmap in English."

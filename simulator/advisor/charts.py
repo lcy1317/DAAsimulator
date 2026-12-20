@@ -64,8 +64,9 @@ def strategy_chart(out, result):
                     linewidth=1.9, color="#bf6d36", label="Always on")
         ax.plot(x, y, "-o", color=color, linewidth=2.6, markersize=4.6,
                 label="Best tested policy")
-        ax.errorbar(x[1:], y[1:], [r["half95"] for r in rows],
-                    fmt="none", ecolor=color, capsize=2)
+        if any(r["half95"] is not None for r in rows):
+            ax.errorbar(x[1:], y[1:], [r["half95"] or 0. for r in rows],
+                        fmt="none", ecolor=color, capsize=2)
         ax.scatter(chosen["mh"] if chosen else 0, chosen[key] if chosen else 0,
                    s=140, edgecolors="white", color=color, linewidths=1.8, zorder=6)
         if i:
@@ -158,6 +159,18 @@ def heatmap_layers(result):
             stops = LOSS if lo < 0 else GAIN
             norm = colors.Normalize(lo, hi if hi > lo else 1.)
         palette = colors.LinearSegmentedColormap.from_list("net", stops)
+        # Keep the interactive SVG compact for 400/800-level studies. Preserve
+        # every recommended pair, all three references and the highest-net rows.
+        capacity = next((c for c in result.get("capacity", []) if c["mh"] == policy["mh"]), None)
+        references = [r for r in result.get("capacity_choices", []) if r["mh"] == policy["mh"]]
+        picks = [r for r in result.get("recommendations", []) if r["mh"] == policy["mh"]]
+        levels = sorted({v for r in rows for v in (r["entry"], r["exit"])})
+        total_levels = len(levels)
+        if total_levels > 101:
+            keep = {levels[i] for i in np.linspace(0, total_levels-1, 80, dtype=int)}
+            keep.update(v for r in picks + references + ranked[:3] for v in (r["entry"], r["exit"]))
+            levels = sorted(keep)
+            rows = [r for r in rows if r["entry"] in keep and r["exit"] in keep]
         cells = []
         for r in rows:
             net = r["net_h"]
@@ -166,14 +179,17 @@ def heatmap_layers(result):
                 mark = "★" if r is best else "●"
             fill = colors.to_hex(palette(norm(net))) if net is not None else MISSING
             cells.append(dict(**r, fill=fill, mark=mark))
-        levels = sorted({v for r in rows for v in (r["entry"], r["exit"])})
-        # Only the display scale changes. Model and CSV values remain in MH/s.
+        # Model and CSV values remain in MH/s.
         scale, unit = next((s, u) for s, u in [(1e12, "EH/s"), (1e9, "PH/s"), (1e6, "TH/s"),
                                                (1e3, "GH/s"), (1., "MH/s")]
                            if levels[-1] >= s or s == 1)
-        ticks = [f"{v / scale:.5g}" for v in levels]
+        for digits in range(5, 18):
+            ticks = [f"{v / scale:.{digits}g}" for v in levels]
+            if len(set(ticks)) == len(levels):
+                break
         layers.append(dict(mh=policy["mh"], levels=levels, labels=ticks, unit=unit,
-                           cells=cells, top=ranked[:3],
+                           total_levels=total_levels, capacity=capacity, references=references,
+                           cells=cells, top=ranked[:3], picks=picks,
                            always=policy["always_net_h"], lo=lo, hi=hi,
                            gradient=[colors.to_hex(palette(i / 12)) for i in range(13)]))
     target = (result["long"] or result["by_load"][-1])["mh"]
@@ -199,14 +215,17 @@ def heatmap_chart(out, result, layer):
         tiles[y, x] = colors.to_rgb(cell["fill"])
         if cell["mark"]:
             star = cell["mark"] == "★"
-            ax.scatter(x, y, marker="*" if star else "o", s=150 if star else 27,
-                       c="#ffcb55" if star else "white", edgecolors="white", linewidths=.7)
+            ax.scatter(x, y, marker="*" if star else "o", s=150 if star else min(27, (115/n)**2),
+                       c="#ffcb55" if star else "white", edgecolors="white",
+                       linewidths=.7 if star else .2, zorder=4 if star else 3)
     ax.imshow(tiles, origin="lower", interpolation="nearest")
-    ax.set_xticks(range(n), labels[:-1], rotation=60, ha="right")
-    ax.set_yticks(range(n), labels[1:])
-    ax.set_xticks(np.arange(-.5, n), minor=True)
-    ax.set_yticks(np.arange(-.5, n), minor=True)
-    ax.grid(which="minor", color="white", linewidth=.85)
+    skip = max(1, int(np.ceil(n / 22)))
+    ax.set_xticks(range(0, n, skip), labels[:-1:skip], rotation=60, ha="right")
+    ax.set_yticks(range(0, n, skip), labels[1::skip])
+    if n <= 30:
+        ax.set_xticks(np.arange(-.5, n), minor=True)
+        ax.set_yticks(np.arange(-.5, n), minor=True)
+        ax.grid(which="minor", color="white", linewidth=.85)
     ax.spines[:].set_visible(False)
     ax.tick_params(which="both", length=0, pad=5, labelsize=8.5)
     ax.set_xlabel(f"Restart below ({unit})", labelpad=8)
@@ -231,7 +250,7 @@ def heatmap_chart(out, result, layer):
 
     note(.636, f"Top pulse settings ({unit})", weight="bold", size=13)
     offsets = [0., .09, .18, .291]
-    for offset, heading in zip(offsets, ["Restart", "Exit", "Net USD/h", "Starts/h"]):
+    for offset, heading in zip(offsets, ["H_in", "H_out", "Net USD/h", "Starts/h"]):
         fig.text(left + offset, .594, heading, size=10, color=MUTED)
     for i, r in enumerate(ranked):
         for offset, key in zip(offsets, ["entry", "exit", "net_h", "starts_h"]):
@@ -249,8 +268,119 @@ def heatmap_chart(out, result, layer):
     note(.312, "Highest net income across all strategies", size=11, color=MUTED)
     note(.267, summary, size=13 if len(summary) > 36 else 15, weight="bold", color=TEAL)
     note(.195, "★   Best positive pulse     ●   Others within 1%", size=10, weight="bold")
-    note(.155, "Gray cells have too few cycles. White cells are invalid.", size=9.5, color=MUTED)
+    note(.155, "Gray cells lack estimates. White cells are invalid.", size=9.5, color=MUTED)
     note(.123, "Both axes show implied hash rate (D/τ) at block updates.", size=9.5, color=MUTED)
-    note(.091, "Small differences can reflect Monte Carlo error.", size=9.5, color=MUTED)
+    note(.091, (f"Showing {len(levels)} of {layer['total_levels']} levels. See heatmap.csv for all pairs."
+                if len(levels) < layer['total_levels'] else
+                "Small differences can reflect Monte Carlo error."), size=9.5, color=MUTED)
     fig.savefig(out, dpi=155)
+    plt.close(fig)
+
+
+def capacity_chart(out, result, layer, *, pdf=None):
+    """Plot every qualifying policy at this peak, including negative net rates."""
+    from .capacity import cm_net
+
+    info = layer["capacity"]
+    refs = {r["role"]: r for r in layer["references"]}
+    points = [r for r in result["heatmap"]
+              if r["mh"] == info["mh"] and r["effective_mh"] is not None]
+    m, p = result["market"], result["plan"]
+    nominal = m["reward"] * 3600 / m["tau"]
+    cm = info["cm_break_even_mh"]
+    peak = info["mh"]
+    blue, green, orange = "#123e69", "#087b6b", "#db561d"
+    fig = plt.figure(figsize=(13, 6.35), facecolor="white")
+    ax = fig.add_axes([.084, .158, .56, .74])
+    ax.set_axisbelow(True)
+    ax.grid(color="#d6e1e6", linestyle=(0, (4, 4)), linewidth=.85)
+    ax.axhline(0, color="#627781", lw=.9)
+    x = [r["effective_mh"] for r in points]
+    y = [r["normalized_net"] for r in points]
+    xmax = max(max(x, default=peak), cm if cm and cm <= peak else 0.) * 1.035
+    line = np.linspace(0., min(peak, xmax), 450)
+    continuous = cm_net(line, m["background"], info["cm_revenue_h"], p["cost"]) / nominal
+    ax.scatter(x, y, color="#86afd1", linewidths=0, s=1.4 if len(x) > 10000 else
+               5 if len(x) > 1000 else 19, alpha=.88, rasterized=True, zorder=2)
+    ax.plot([], [], "o", color="#86afd1", ms=6, label="Pulse mining")
+    ax.plot(line, continuous, "--", color=orange, lw=1.9, dashes=(5, 4), label="Continuous mining")
+    ax.set_xlim(0., xmax)
+    ax.xaxis.set_major_locator(MaxNLocator(nbins=8))
+    ax.yaxis.set_major_locator(MaxNLocator(nbins=7))
+    ax.set_xlabel("Average effective hash rate  (MH/s)", fontsize=13, labelpad=9)
+    ax.set_ylabel("Normalized net profit rate", fontsize=13, labelpad=8)
+    ax.tick_params(labelsize=10)
+    for spine in ax.spines.values():
+        spine.set_color("#a9bbc3")
+    ax.legend(loc="lower left", bbox_to_anchor=(0, 1.012), ncol=2, borderaxespad=0,
+              frameon=False, fontsize=11, handlelength=2.6)
+    low = min(0., min(y, default=0.), float(continuous.min()))
+    high = max(0., max(y, default=0.), float(continuous.max()))
+    extent = high - low or 1.
+    ax.set_ylim(low - .13 * extent, high + .19 * extent)
+    if not points:
+        ax.text(.5, .87, "No pulse pair qualified", transform=ax.transAxes,
+                ha="center", color=MUTED, bbox=dict(fc="white", ec="none"))
+    if cm and cm <= peak:
+        ax.plot(cm, 0, "o", mec=orange, mfc="white", mew=1.7, ms=7, zorder=5)
+        ax.annotate("CM", (cm, 0), xytext=(-12 if cm > .16*xmax else 12, -23),
+                    textcoords="offset points", color=orange, weight="bold", fontsize=10,
+                    ha="right" if cm > .16*xmax else "left",
+                    arrowprops=dict(arrowstyle="-", color=orange, lw=1.1))
+    same_pair = "B" in refs and refs["A"]["effective_mh"] == refs["B"]["effective_mh"] and (
+        refs["A"]["entry"], refs["A"]["exit"]) == (refs["B"]["entry"], refs["B"]["exit"])
+    for role, color, symbol in [("A", blue, "o"), ("B", green, "s")]:
+        if role not in refs or (same_pair and role == "B"):
+            continue
+        row = refs[role]
+        h, net, base = row["effective_mh"], row["normalized_net"], row["cm_matched_net_h"] / nominal
+        ax.plot([0, h], [0, net], color=color, lw=1.45, zorder=3)
+        ax.plot([h, h], [base, net], color=color, lw=2., zorder=4)
+        ax.plot(h, base, "o", mfc="white", mec=orange, ms=5, mew=1.2, zorder=4)
+        ax.plot(h, net, symbol, mfc=color, mec="white", ms=9, mew=1.2, zorder=6)
+        dx = 13 if role == "A" and h < .94*xmax else -13
+        ax.annotate("A / B" if same_pair else role, (h, net), xytext=(dx, 18),
+                    textcoords="offset points", color=color, weight="bold", ha="center",
+                    arrowprops=dict(arrowstyle="-", color=color, lw=1.05))
+    if "PM" in refs:
+        row = refs["PM"]
+        xy = row["effective_mh"], row["normalized_net"]
+        ax.plot(*xy, "o", mfc="none", mec=INK, mew=1.65, ms=10, zorder=5)
+        ax.annotate("PM", xy, xytext=(4 if xy[0] > .9*xmax else 28, 28), ha="center",
+                    textcoords="offset points", color=INK, fontsize=10, weight="bold",
+                    arrowprops=dict(arrowstyle="-", color=INK, lw=1.05))
+
+    left = .688
+    def note(y, label, color=INK, size=11, weight="normal"):
+        fig.text(left, y, label, color=color, size=size, weight=weight)
+
+    note(.918, f"{fmt(peak)} MH/s peak", size=17, weight="bold")
+    note(.864, f"Background {fmt(m['background'])}   ·   Active total {fmt(info['network_peak_mh'])} MH/s", MUTED, 10)
+    for role, top, color in [("A", .777, blue), ("B", .605, green)]:
+        row = refs.get(role)
+        caption = "Highest pulse net" if role == "A" else f"Budget ≤ {fmt(info['effective_budget_mh'])} MH/s"
+        note(top, f"{role}   {caption}", color, 12, "bold")
+        if row:
+            note(top-.049, f"H_in {fmt(row['entry'],4)}   ·   H_out {fmt(row['exit'],4)}", color, 10.5)
+            note(top-.095, f"{fmt(row['effective_mh'])} effective MH/s   ·   {fmt(row['net_h'])} USD/h", INK, 10.5)
+        else:
+            note(top-.049, "No qualifying profitable pair", MUTED, 10)
+    if "B" in refs and not same_pair:
+        gain = info["efficiency_change_pct"]
+        note(.411, f"A → B    {gain:+.1f}% net per effective MH/s", green if gain >= 0 else INK, 11.5, "bold")
+        note(.365, f"{info['saved_pct']:.1f}% less hash rate   ·   {info['retained_pct']:.1f}% net retained", MUTED, 10)
+    elif same_pair:
+        note(.408, "A also meets the budget for B.", MUTED, 10)
+    bound = ("No finite limit" if cm is None else
+             f"{fmt(cm)} MH/s" if cm else "No positive range")
+    note(.264, f"CM break-even    {bound}", orange, 11.5, "bold")
+    pm = info["pm_max_effective_mh"]
+    note(.202, "PM maximum    " + (f"{fmt(pm)} MH/s" if pm else "No profitable pair"), blue, 11.5, "bold")
+    note(.147, f"{len(points):,} qualifying pairs   ·   {info['profitable_pairs']:,} profitable", MUTED, 10)
+    note(.098, "PM is the highest profitable rate tested.", MUTED, 10)
+    fig.text(.084, .035, "Origin lines show net per effective hash rate. Vertical gaps compare equal average rates.",
+             fontsize=9.8, color=MUTED)
+    fig.savefig(out, format="png", dpi=145)
+    if pdf is not None:
+        fig.savefig(pdf, format="pdf", dpi=200)
     plt.close(fig)

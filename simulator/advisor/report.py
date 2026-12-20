@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import base64
 import csv
+from io import BytesIO
 from html import escape
 import json
 from pathlib import Path
 
-from .charts import fmt, heatmap_chart, heatmap_layers, label, plt, schedule_chart, strategy_chart
+from ..networks import describe
+from .charts import capacity_chart, fmt, heatmap_chart, heatmap_layers, label, plt, schedule_chart, strategy_chart
+from .cycles import CHOICE_FIELDS
 from .market import Market
 from .model import Plan, example_path
 
@@ -54,10 +57,23 @@ def _timing(first):
 def _source(result):
     m = result["market"]
     src = m["source"]
-    params = (f"ASERT half-life {fmt(m['parameter'])} s" if m["daa"] == "asert"
-              else f"EMA window {fmt(m['parameter'])} blocks")
-    details = [f"Target interval {fmt(m['tau'])} s, {params}. Background {fmt(m['background'])} MH/s. "
+    params = describe(m["daa"], m["parameter"], src.get("xcb_parent_uncles", False))
+    interval = "Reference interval" if m["daa"] == "cryptore" else "Target interval"
+    details = [f"{interval} {fmt(m['tau'])} s, {params}. Background {fmt(m['background'])} MH/s. "
                f"Current implied hash rate {fmt(m['current'])} MH/s."]
+    if "network" in src:
+        details.append("Offline DAA preset " + escape(src["network"]) +
+                       ". Background, work and rewards come from scenario inputs.")
+    notes = {
+        "bitcoin": "Simulation starts a new retarget period. Compact target rounding and the proof-of-work limit are omitted.",
+        "monero": "The model uses increasing timestamps and initializes prior blocks at the current work and target spacing.",
+        "cryptore": "The reference interval is nominal. The model uses a fixed parent uncle status and applies the timing update after each block.",
+        "qpow": "The model applies the QPoW update after each simulated block.",
+        "asert": "The simulation uses a local anchor and floating-point ASERT after each block.",
+        "wtema": "The model uses a continuous reciprocal target without compact rounding or a proof-of-work limit.",
+    }
+    if m["daa"] in notes:
+        details.append(notes[m["daa"]])
     if "height" in src:
         details.append(f"Block {int(src['height']):,}, difficulty {fmt(src['difficulty'])}. "
                        f"The latest block target approximates current difficulty. The trailing 24-hour "
@@ -89,10 +105,11 @@ def _checks(r):
     if check and check["status"] == "checked":
         status = "inside" if check["in_interval"] else "outside"
         extra = (f"The independent ASERT solver estimates {fmt(check['net_h_480'])} USD/h at 480 bins "
-                 f"and {fmt(check['net_h_960'])} USD/h at 960 bins. The latter falls {status} the "
-                 f"approximate 95% Monte Carlo interval.")
+                 f"and {fmt(check['net_h_960'])} USD/h at 960 bins.")
+        if check["in_interval"] is not None:
+            extra += f" The latter falls {status} the approximate 95% Monte Carlo interval."
     elif check:
-        extra = "The discrete solver could not cross-check this configuration. Only simulation estimates are shown."
+        extra = "The independent discrete solver could not cross-check this configuration."
     if long:
         close = [fmt(x["mh"]) for x in r["by_load"] if x["net_h"] >= .99 * long["net_h"]]
         if len(close) > 1:
@@ -104,8 +121,27 @@ def _card(title, row, key):
     if not row:
         return f"<article><small>{title}</small><h2>Stay idle</h2>Zero net income</article>"
     unit = "USD/h" if key == "net_h" else "USD"
+    error = f" ± {fmt(row['half95'])}" if row["half95"] else ""
     return (f"<article><small>{title}</small><h2>{label(row)}</h2>"
-            f"<b>{fmt(row[key])} ± {fmt(row['half95'])} {unit}</b> net</article>")
+            f"<b>{fmt(row[key])}{error} {unit}</b> net</article>")
+
+
+def _method(sample, daa):
+    if sample.get("capacity_step") is not None:
+        return (f"The fixed-peak ASERT sweep uses {sample['integration_nodes']:,} quadrature nodes and "
+                f"{fmt(sample['capacity_step'], 5)} MH/s spacing. Thresholds start at the background "
+                "and exclude the full active rate. Each pair retains the difficulty overshoot across phases.")
+    if sample["threshold_grid"] is not None:
+        low, high, step = sample["threshold_grid"]
+        return (f"ASERT steady-state integration uses implied thresholds from {fmt(low)} to "
+                f"{fmt(high)} MH/s in steps of {fmt(step)}. The model carries difficulty across "
+                "phase changes. A finer integration grid checks shortlisted pairs before the final ranking. "
+                "Exits at or above the active network rate and unresolved cycles are excluded.")
+    return (f"The policy search uses {sample['final_paths']} paths of {sample['final_blocks']:,} blocks "
+            f"after {sample['warmup']:,} warm-up blocks. Shocks are paired across policies. "
+            f"Pulses require at least {3*sample['final_paths']} complete cycles. "
+            + ("Continuous ASERT mining uses its steady-state expectation." if daa == "asert" else
+               "Continuous mining is simulated under the same rule."))
 
 
 def _rows(r):
@@ -135,26 +171,125 @@ def _image(path):
     return "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
 
 
+def _capacity_overview(layers):
+    if len(layers) <= 1:
+        return ""
+    rows = []
+    for layer in layers:
+        c = layer["capacity"]
+        refs = {r["role"]: r["effective_mh"] for r in layer["references"]}
+        values = [c["mh"], c["network_peak_mh"], refs.get("A"), refs.get("B"),
+                  c["cm_break_even_mh"], c["cm_break_even_total_mh"],
+                  c["pm_max_effective_mh"], c["pm_max_total_mh"]]
+        cells = [fmt(v, 3) for v in values]
+        if c["cm_break_even_mh"] is None:
+            cells[4:6] = ["Unbounded", "Unbounded"]
+        rows.append("<tr>" + "".join(f"<td>{v}</td>" for v in cells) + "</tr>")
+    widest = max((c for c in (layer["capacity"] for layer in layers)
+                  if c["pm_max_effective_mh"] is not None),
+                 default=None, key=lambda c: c["pm_max_effective_mh"])
+    message = (f"Across all peaks, the highest profitable pulse rate tested was "
+               f"<b>{fmt(widest['pm_max_effective_mh'])} effective MH/s</b> at "
+               f"{fmt(widest['mh'])} MH/s peak, or {fmt(widest['pm_max_total_mh'])} MH/s total."
+               if widest else "No peak had a qualifying profitable pulse.")
+    return f"""<p>{message}</p><details><summary>Compare capacity across {len(layers)} peaks (MH/s)</summary>
+<div class="scroll"><table><thead><tr><th>Peak</th><th>Active total</th><th>A effective</th>
+<th>B effective</th><th>CM break-even</th><th>CM total</th><th>PM effective max.</th>
+<th>PM total avg.</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>
+<small>Entries refer to tested pairs. A dash indicates an unavailable estimate.</small></details>"""
+
+
+def _capacity_panels(result, out, layers, default):
+    """Render a self-contained comparison for every selectable peak."""
+    panels = []
+    for i, layer in enumerate(layers):
+        c, refs = layer["capacity"], layer["references"]
+        image = BytesIO()
+        capacity_chart(image, result, layer, pdf=out / "capacity.pdf" if i == default else None)
+        if i == default:
+            (out / "capacity.png").write_bytes(image.getvalue())
+        chart = base64.b64encode(image.getvalue()).decode("ascii")
+        cm = c["cm_break_even_mh"]
+        if cm is None:
+            limit = "Zero running cost gives no finite continuous break-even rate."
+        elif cm == 0:
+            limit = "Continuous mining has no positive range at this cost."
+        else:
+            limit = (f"Continuous break-even is <b>{fmt(cm)} MH/s</b> added, "
+                     f"{fmt(c['cm_break_even_total_mh'])} MH/s total.")
+            if cm > c["mh"]:
+                limit += " This exceeds the selected peak."
+        note = []
+        if c["budget_is_default"]:
+            note.append("B uses the default budget of 20% of the selected peak.")
+        if not refs:
+            note.append("No tested pulse qualified with positive net income at this peak.")
+        elif c["saved_mh"] is None:
+            note.append("No profitable pair met the effective-rate budget for B.")
+        elif c["saved_mh"] == 0:
+            note.append("A already meets the budget for B.")
+        else:
+            note.append(f"Moving from A to B frees {fmt(c['saved_mh'], 3)} MH/s on average "
+                        f"and retains {fmt(c['retained_pct'], 1)}% of A’s net income.")
+        pm = next((r for r in refs if r["role"] == "PM"), None)
+        if pm:
+            note.append(f"The highest profitable pulse rate tested is {fmt(c['pm_max_effective_mh'])} "
+                        f"MH/s added, {fmt(c['pm_max_total_mh'])} MH/s total. Finer thresholds may change it.")
+            low = pm["replay_net_h"] - pm["replay_half95"]
+            if low <= 0:
+                note.append("<strong>The independent replay does not establish positive net income at PM.</strong>")
+        if result["market"]["daa"] != "asert":
+            note.append("The continuous curve estimates returns at the simulated continuous block rate "
+                        "for this peak. Block timing can change at other loads.")
+        table = []
+        for row in refs:
+            role = row["role"]
+            values = [fmt(row["entry"], 5), fmt(row["exit"], 5), fmt(100 * row["duty"]) + "%",
+                      fmt(row["effective_mh"], 4), fmt(row["total_effective_mh"], 4),
+                      fmt(row["normalized_net"], 6), fmt(row["net_h"], 4),
+                      fmt(row["net_per_effective_mh_h"], 5), fmt(row["cm_matched_net_h"], 4),
+                      fmt(row["gain_h"], 4), fmt(row["net_cycle"], 4),
+                      fmt(row["replay_net_h"], 3) + " ± " + fmt(row["replay_half95"], 3)]
+            table.append(f'<tr><td><button data-role="{role}">{role} · {row["purpose"]}</button></td>'
+                         + "".join(f"<td>{v}</td>" for v in values) + "</tr>")
+        hidden = "hidden" if i != default else ""
+        panels.append(f"""<div class="capacity-panel" {hidden}>
+<p>Installed capacity <b>{fmt(c['installed_mh'])} MH/s</b> · Background {fmt(c['background_mh'])} MH/s ·
+Maximum network total <b>{fmt(c['network_limit_mh'])} MH/s</b> · Budget for B {fmt(c['effective_budget_mh'])} MH/s</p>
+<img src="data:image/png;base64,{chart}" alt="Pulse and continuous net profit at equal effective hash rates for {fmt(c['mh'])} MH/s peak">
+<p>{limit} {' '.join(note)}</p>
+<div class="scroll"><table class="cap-table" aria-label="Effective capacity reference policies" {'' if table else 'hidden'}>
+<thead><tr><th>Reference policy</th><th>H<sub>in</sub></th><th>H<sub>out</sub></th><th>Duty</th>
+<th>Effective<br>MH/s</th><th>Total avg.<br>MH/s</th><th>Normalized<br>net</th><th>Net<br>USD/h</th>
+<th>Net / effective<br>MH/s per hour</th><th>Equal-rate CM<br>USD/h</th><th>Gain<br>USD/h</th>
+<th>Net / cycle<br>USD</th><th>Replay<br>USD/h ± 95% error</th></tr></thead>
+<tbody>{''.join(table)}</tbody></table></div></div>""")
+    return "".join(panels)
+
+
 def _html(r, out, layers, default):
     m, p, sample = r["market"], r["plan"], r["sampling"]
     action, policy = _decision(r)
     name = escape(m["name"])
     mode = {"demo": "Hypothetical example", "bch": "Network snapshot",
+            "network": "Network preset with scenario inputs",
             "snapshot": "Saved snapshot", "custom": "Custom inputs"}[r["mode"]]
     baseline = r["continuous"]
     cards = (_card(f"Single window · {fmt(p['minutes'])} min", r["short"], "net") +
-             _card("Long run · including idle time", r["long"], "net_h") +
+             _card("Long run · highest hourly net including waits", r["long"], "net_h") +
              _card("Continuous mining or idle", baseline if baseline["net_h"] > 0 else None, "net_h"))
     now_gross = r["spot_gross_per_mh_h"]
     now_net = now_gross * (1 - p["pool_pct"] / 100) - p["cost"]
     # Heatmap data contains only numeric outputs, colors and fixed labels.
-    data = json.dumps(dict(layers=layers, default=default), allow_nan=False, separators=(",", ":"))
+    data = json.dumps(dict(layers=layers, default=default, mode=(r["long"] or {}).get("mode", "idle"),
+                           fields=CHOICE_FIELDS), allow_nan=False, separators=(",", ":"))
+    panels = _capacity_panels(r, out, layers, default)
     interactive = Path(__file__).with_name("heatmap.html").read_text(encoding="utf-8")
     return f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{name} · Mining returns</title>
 <style>
 *{{box-sizing:border-box}}body{{background:#f3f6f6;color:#163749;font:15px/1.65 'Segoe UI',Arial,sans-serif;margin:0}}
-main{{max-width:1180px;margin:auto;padding:28px 20px 64px}}header{{border-bottom:2px solid #0b7a67;padding:10px 0}}
+main{{max-width:1330px;margin:auto;padding:28px 20px 64px}}header{{border-bottom:2px solid #0b7a67;padding:10px 0}}
 h1,h2,h3{{margin:4px 0 8px;line-height:1.4}}h1{{font-size:29px}}h2{{font-size:26px}}small,p{{color:#4b6773}}
 small{{font-size:14px}}b{{color:#06715e}}section,article{{background:white;border:1px solid #dbe6e7;padding:20px;border-radius:12px}}
 section{{margin-top:16px}}.summary{{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:18px}}
@@ -166,14 +301,27 @@ button[aria-pressed=true]{{background:#087c69;color:white}}p{{margin:9px 0;overf
 body.long [data-kind="short"],body.short [data-kind="long"]{{display:none}}
 @media(max-width:680px){{.summary{{grid-template-columns:1fr}}section,article{{padding:12px}}main{{padding:15px 10px}}}}
 
+.cap-table td:first-child,.cap-table th:first-child{{position:sticky;left:0;background:white;text-align:left}}
+.cap-table button{{margin:0;padding:5px 9px;background:#e9f3f5;font-size:14px;font-weight:600}}
+.cap-table button:hover{{background:#d2e9eb}}.capacity-panel strong{{color:#98452d}}
 a{{color:#265d8d}}h3{{font-size:20px}}button,select{{font:inherit}}h2{{margin-top:8px}}
 </style><body class="long"><main><header><small>{mode} &nbsp; / &nbsp; {m['daa'].upper()} &nbsp; / &nbsp; Capacity {fmt(p['capacity'])} MH/s</small>
 <h1>{name} · Mining returns</h1>Ranked by total expected net income. At the current difficulty, each MH/s earns
 {fmt(now_gross,5)} USD/h gross and {fmt(now_net,5)} USD/h after pool fees and running costs.</header>
-<div class="summary">{cards}</div><section><h3>{action} under the long-run policy</h3>{policy}
+<div class="summary">{cards}</div><section><h3>{action} under the highest-net long-run policy</h3>{policy}
 <p><b>Single window</b> · {_window(r)}</p>
 <p>{_checks(r)}</p></section>
 <section id="thresholds"><script type="application/json" id="grid-data">{data}</script>
+<div class="maphead"><h2>Effective hash rate and capacity</h2>
+<label id="cap-control" hidden>Peak dispatch <select id="cap-load"></select></label></div>
+<p>Average effective rate equals the selected peak times the active share of elapsed time.
+Total average hash rate includes the background. All thresholds are implied MH/s.</p>
+{_capacity_overview(layers)}
+{panels}
+<p class="note">Select a reference policy to inspect its thresholds below. A and B compare positive pulse policies.
+PM marks a capacity observation. Compare income with continuous mining (CM) and staying idle before deciding.
+Normalized net divides hourly net by the nominal gross network reward per hour.</p>
+</section><section>
 <img id="map-image" src="{_image(out/'heatmap.png')}" alt="Restart and exit threshold heatmap with top pulse settings">
 {interactive}</section>
 <section><img src="{_image(out/'strategy.png')}" alt="Net income by added hash rate for each horizon"></section>
@@ -191,27 +339,33 @@ Green highlights the highest positive net income for this horizon. Staying idle 
 <section><h3>Inputs and method</h3><p>{_source(r)}</p>
 <p>Running cost {fmt(p['cost'],6)} USD per MH/s per active hour, pool fee {fmt(p['pool_pct'])}%,
 startup cost {fmt(p['start_cost'])} USD per activation. Idle costs are zero. Depreciation, taxes and opportunity costs are excluded.</p>
-<p>Seed {p['seed']}. The single window uses {sample['window_paths']:,} paths. Each of {sample['grid_points']:,}
-long-run policies uses {sample['final_paths']} independent paths of {sample['final_blocks']:,} blocks after
-{sample['warmup']:,} warm-up blocks. The same random draws are shared across policies.
-{sample['eligible']:,} policies qualified, including continuous mining. Pulses require at least
-{3*sample['final_paths']} completed cycles across paths. Continuous ASERT mining uses its steady-state expectation.</p>
-<p>Rewards reflect expected block shares. The ± values indicate approximate 95% Monte Carlo errors for fixed policies,
-without adjustment for selection. Price, background and block reward stay fixed.
-The model excludes solo payout variance, pool settlement differences and price risk.</p></section></main>
+<p>Seed {p['seed']}. The single window uses {sample['window_paths']:,} paths. {_method(sample, m['daa'])}
+{sample['eligible']:,} of {sample['grid_points']:,} policy and load combinations qualified, including continuous mining.</p>
+<p>Each listed pulse choice is replayed on {sample['final_paths']} independent paths of
+{sample['final_blocks']:,} blocks after {sample['warmup']:,} warm-up blocks. Loss frequencies use only complete
+start-to-start cycles. Solo payouts sample full block wins without pool charges. Proportional payouts apply
+the configured fee. Rankings use expected block shares. The ± values are approximate 95% Monte Carlo errors
+for individual estimates, without adjustment for selection. Price, background and block reward stay fixed.</p></section></main>
 <script>function pick(mode,button){{document.body.className=mode;document.querySelectorAll('#tabs button').forEach(b=>b.setAttribute('aria-pressed',b===button));}}</script></body></html>"""
 
 
 def write_report(out: Path, result):
     out.mkdir(parents=True, exist_ok=True)
     for stem, data in (("market", result["market"]), ("summary", result)):
-        (out / f"{stem}.json").write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2),
-                                          encoding="utf-8")
+        with (out / f"{stem}.json").open("w", encoding="utf-8") as stream:
+            compact = stem == "summary" and len(result["heatmap"]) > 10000
+            json.dump(data, stream, ensure_ascii=False, allow_nan=False,
+                      indent=None if compact else 2, separators=(",", ":") if compact else None)
     trace = example_path(Market(**result["market"]), Plan(**result["plan"]), result["long"])
-    for key in ("window", "by_load", "finalists", "heatmap", "schedule"):
+    for key in ("window", "by_load", "finalists", "heatmap", "recommendations",
+                "capacity", "capacity_choices", "schedule"):
         rows = trace if key == "schedule" else result[key]
         with (out / f"{key}.csv").open("w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+            fields = CHOICE_FIELDS if key == "recommendations" else dict.fromkeys(k for r in rows for k in r)
+            if key == "capacity_choices":
+                leading = ("role", "purpose", "mh", "entry", "exit", "effective_mh", "total_effective_mh", "net_h")
+                fields = dict.fromkeys([*leading, *fields])
+            writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()
             writer.writerows(rows)
     layers, default = heatmap_layers(result)

@@ -11,6 +11,7 @@ import numpy as np
 
 from simulator.advisor.__main__ import market_from_args, parser, plan_from_args
 from simulator.advisor.charts import MISSING, heatmap_layers
+from simulator.advisor.cycles import CHOICE_FIELDS, alternatives, cycle_metrics
 from simulator.advisor.market import Market, bch_market, spot, work_from_bits
 from simulator.advisor.model import Plan, break_even, evaluate, example_path, first_switch, recommend, window
 from simulator.advisor.report import write_report
@@ -108,6 +109,12 @@ class Advisor(unittest.TestCase):
         self.assertIsNone(r["long"])
         self.assertEqual(r["window"][0]["minutes"], 0)
         self.assertIsNone(r["first_switch"])
+        self.assertEqual(r["recommendations"], [])
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            write_report(out, dict(r, mode="demo"))
+            with (out / "recommendations.csv").open(encoding="utf-8-sig", newline="") as f:
+                self.assertEqual(list(csv.reader(f)), [list(CHOICE_FIELDS)])
         self.assertTrue(all(x["added_mh"] == 0 for x in example_path(DEMO, plan, r["long"])))
 
     def test_startup_overrides_positive_spot_net(self):
@@ -164,6 +171,61 @@ class Advisor(unittest.TestCase):
         self.assertAlmostEqual(row["net_h"] - extra["net_h"], row["starts_h"] * 5)
         self.assertAlmostEqual(row["on_min"] + row["wait_min"], 60 / row["starts_h"])
         self.assertEqual(row, evaluate(DEMO, Plan(90, 24, 2), **args)[0])
+        c = cycle_metrics(extra)
+        self.assertAlmostEqual(c["startup_cycle"], 5.)
+        self.assertAlmostEqual(c["net_cycle"], c["gross_cycle"] * .98 - c["running_cycle"] - 5.)
+        self.assertAlmostEqual(c["roi_pct"], 100 * c["net_cycle"] / (c["running_cycle"] + 5.))
+        self.assertAlmostEqual(c["net_cycle_per_mh"] * extra["starts_h"], extra["net_per_mh_h"])
+
+    def test_distinct_alternatives_at_one_load(self):
+        rows = [dict(entry=i, exit=20, net_h=net, starts_h=starts) for i, (net, starts) in
+                enumerate([(100, 8), (99, 4), (98, 5), (94, 1), (92, 1), (0, .1), (-1, .01)])]
+        picks = alternatives(rows, 95)
+        self.assertEqual([p["floor_pct"] for p in picks], [100, 99, 90])
+        self.assertEqual([p["net_h"] for p in picks], [100, 99, 94])
+        self.assertEqual([p["status"] for p in picks], ["candidate", "candidate", "comparison"])
+        self.assertEqual(alternatives(rows[-2:], 0), [])
+
+    def test_stationary_thresholds_and_replay(self):
+        args = parser().parse_args("--threshold-grid 120 135 1".split())
+        market = Market("Example", 100, 100, 60, 60, "asert", 1800)
+        r = recommend(market, Plan(300, 21.6, 0, steps=1), args.threshold_grid)
+        self.assertEqual(len(r["heatmap"]), 120)
+        best, balanced = r["recommendations"][:2]
+        self.assertEqual((best["entry"], best["exit"]), (127, 128))
+        self.assertEqual((balanced["entry"], balanced["exit"]), (121, 132))
+        self.assertAlmostEqual(balanced["net_cycle"], 91.03, places=2)
+        self.assertAlmostEqual(best["net_h"], r["asert_check"]["net_h_960"], delta=.1)
+        self.assertIsNone(r["asert_check"]["in_interval"])
+        for row in r["recommendations"]:
+            self.assertGreaterEqual(row["retained_pct"], row["floor_pct"])
+            self.assertAlmostEqual(row["cycle_min"], row["on_min"] + row["wait_min"])
+            self.assertTrue(0 <= row["solo_loss_pct"] <= 100)
+            self.assertTrue(0 <= row["share_loss_pct"] <= 100)
+            self.assertAlmostEqual(row["net_h"], row["replay_net_h"], delta=3 * row["replay_half95"])
+
+    def test_invalid_stationary_grid_and_excluded_cells(self):
+        from simulator.advisor.asert_grid import stationary_grid
+        plan = Plan(10, 20, 1, steps=1)
+        for grid in [(90, 80, 1), (100, 120, 0), (100, 120, .1)]:
+            with self.assertRaises(ValueError):
+                next(stationary_grid(DEMO, plan, [10], *grid))
+        r = recommend(DEMO, plan, (110, 120, 5))
+        self.assertEqual(r["long"]["mode"], "always")
+        self.assertEqual(r["recommendations"], [])
+        self.assertTrue(all(x["net_cycle"] is None for x in r["heatmap"]))
+
+    def test_specific_capacity_options(self):
+        args = parser().parse_args("--capacity 100 --loads 50 10 25.5".split())
+        plan, _ = plan_from_args(args)
+        self.assertEqual(plan.steps, 3)
+        r = recommend(DEMO, plan, (210, 215, 5), loads=args.loads)
+        self.assertEqual(r["sampling"]["loads"], [10., 25.5, 50.])
+        for key in ("by_load", "window"):
+            self.assertEqual([x["mh"] for x in r[key]], r["sampling"]["loads"])
+        for loads in ([], [0], [10, 10], [101], [float("nan")]):
+            with self.assertRaisesRegex(ValueError, "loads"):
+                recommend(DEMO, plan, loads=loads)
 
     def test_output_and_solver_agree_on_profitable_case(self):
         r = recommend(DEMO, Plan(100, 36, 2, steps=2))
@@ -184,13 +246,32 @@ class Advisor(unittest.TestCase):
             self.assertTrue((out / "schedule.png").read_bytes().startswith(b"\x89PNG"))
             self.assertTrue((out / "heatmap.png").read_bytes().startswith(b"\x89PNG"))
             html = (out / "report.html").read_text(encoding="utf8")
-            self.assertEqual(html.count("data:image/png;base64,"), 3)
+            self.assertEqual(html.count("data:image/png;base64,"), 3 + len(r["by_load"]))
+            self.assertIn("Effective hash rate and capacity", html)
+            self.assertIn('id="cap-load"', html)
+            self.assertTrue((out / "capacity.png").read_bytes().startswith(b"\x89PNG"))
+            self.assertTrue((out / "capacity.pdf").read_bytes().startswith(b"%PDF"))
+            for key in ("capacity", "capacity_choices"):
+                with (out / f"{key}.csv").open(encoding="utf-8-sig", newline="") as f:
+                    self.assertEqual(len(list(csv.DictReader(f))), len(r[key]))
             self.assertIn('<html lang="en">', html)
             self.assertNotRegex(html, r"[\u4e00-\u9fff]")
             self.assertIn("Restart and exit thresholds", html)
+            for control in ("policies", "load", "floor", "metric", "hin", "hout", "csv", "tiles"):
+                self.assertIn(f'id="{control}"', html)
             data = json.loads(html.split('id="grid-data">')[1].split("</script>")[0])
             self.assertEqual(len(data["layers"]), 2)
+            for layer in data["layers"]:
+                self.assertEqual(layer["capacity"]["mh"], layer["mh"])
+                pairs = {(r["entry"], r["exit"]) for r in layer["cells"]}
+                self.assertTrue(all((r["entry"], r["exit"]) in pairs for r in layer["references"]))
             best = data["layers"][data["default"]]["top"][0]
+            choices = data["layers"][data["default"]]["picks"]
+            self.assertEqual(choices, [x for x in r["recommendations"] if x["mh"] == long["mh"]])
+            with (out / "recommendations.csv").open(encoding="utf-8-sig", newline="") as f:
+                picks = list(csv.DictReader(f))
+            self.assertEqual(len(picks), len(r["recommendations"]))
+            self.assertEqual(float(picks[0]["net_cycle"]), r["recommendations"][0]["net_cycle"])
             for key in ("mh", "entry", "exit", "net_h", "half95", "starts_h"):
                 self.assertEqual(best[key], long[key])
             with (out / "heatmap.csv").open(encoding="utf-8-sig", newline="") as f:
@@ -209,3 +290,6 @@ class Advisor(unittest.TestCase):
         self.assertIsNone(r["asert_check"])
         self.assertAlmostEqual(r["short"]["minutes"], 10)
         self.assertTrue(math.isfinite(r["long"]["net_h"]))
+        self.assertTrue(all(x["roi_pct"] is None for x in r["recommendations"]))
+        with self.assertRaisesRegex(ValueError, "ASERT"):
+            recommend(m, Plan(100, 0, 0, steps=1), (100, 140, 5))

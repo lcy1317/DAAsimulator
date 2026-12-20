@@ -8,6 +8,8 @@ import math
 import re
 from urllib.request import Request, urlopen
 
+from ..networks import Rule, get_network
+
 STATS = "https://api.blockchair.com/bitcoin-cash/stats"
 BLOCKS = "https://api.blockchair.com/bitcoin-cash/blocks?limit=24"
 PRICE = "https://api.coinbase.com/v2/prices/{}-USD/spot"
@@ -21,19 +23,23 @@ class Market:
     tau: float
     reward: float           # USD/block including transaction fees, before pool fee
     daa: str
-    parameter: float        # ASERT half-life (s) or EMA window (blocks)
+    parameter: float        # primary DAA setting, see networks.RULES
     source: dict = field(default_factory=dict)
 
     def __post_init__(self):
-        if self.daa not in ("asert", "ema"):
-            raise ValueError("Advisor supports ASERT and EMA only. Check the actual chain rule.")
+        Rule(self.daa, self.tau, self.parameter)
         if not all(math.isfinite(x) and x > 0 for x in
                    (self.background, self.current, self.tau, self.reward, self.parameter)):
             raise ValueError("Network inputs and block value must be finite and positive.")
-        if self.daa == "ema" and self.parameter <= 1:
-            raise ValueError("EMA window must exceed one block.")
         if not self.name.strip() or not isinstance(self.source, dict):
             raise ValueError("Supply a project name and source metadata.")
+        if "network" in self.source:
+            preset = get_network(self.source["network"])
+            if (self.daa, self.tau, self.parameter) != (preset.daa, preset.tau, preset.parameter):
+                raise ValueError("Snapshot DAA settings differ from the selected network.")
+        if "xcb_parent_uncles" in self.source:
+            if self.daa != "cryptore" or not isinstance(self.source["xcb_parent_uncles"], bool):
+                raise ValueError("Invalid Cryptore parent uncle setting.")
 
 
 def read_json(url):

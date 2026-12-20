@@ -6,20 +6,19 @@ import json
 import math
 from pathlib import Path
 
+from ..networks import RULES, add_rule_arguments, rule_from_args
 from .market import Market, bch_market, spot
 from .model import Plan, recommend
 from .report import write_report
 
 
 def parser():
-    p = argparse.ArgumentParser(description="Compare dispatch sizes and mining thresholds in USD.")
+    p = argparse.ArgumentParser(description="Compare dispatch sizes and mining thresholds in USD.",
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--project", choices=("demo", "bch", "custom"), default="demo")
     p.add_argument("--snapshot", type=Path, help="Use a previously saved market.json instead of a feed")
     p.add_argument("--name", help="Project label for custom inputs")
-    p.add_argument("--daa", choices=("asert", "ema"))
-    p.add_argument("--tau", type=float, help="Target seconds per block")
-    p.add_argument("--half-life", type=float, help="ASERT half-life in seconds")
-    p.add_argument("--ema-window", type=float, help="EMA window in blocks")
+    add_rule_arguments(p)
     p.add_argument("--background", type=float, help="Background excluding your equipment, MH/s")
     current = p.add_mutually_exclusive_group()
     current.add_argument("--current", type=float, help="Current DAA-equivalent MH/s")
@@ -40,7 +39,16 @@ def parser():
     p.add_argument("--rent", type=float, help="Active rental USD per MH/s per hour")
     p.add_argument("--start-cost", type=float, default=0., help="Fixed USD per activation")
     p.add_argument("--minutes", type=float, default=60.)
-    p.add_argument("--steps", type=int, default=10, help="Number of nonzero capacity options")
+    sizes = p.add_mutually_exclusive_group()
+    sizes.add_argument("--steps", type=int, default=10, help="Number of evenly spaced capacity options")
+    sizes.add_argument("--loads", type=float, nargs="+", metavar="MH/S",
+                       help="Test only these added hash rates, up to --capacity")
+    sizes.add_argument("--capacity-step", type=float, metavar="MH/S",
+                       help="Fixed-peak ASERT sweep from background to active total, exclusive. Up to 800 levels.")
+    p.add_argument("--effective-budget", type=float, metavar="MH/S",
+                   help="Average hash-rate budget for policy B (default 20%% of each tested peak)")
+    p.add_argument("--threshold-grid", type=float, nargs=3, metavar=("LOW", "HIGH", "STEP"),
+                   help="ASERT only. Search an explicit range of implied MH/s using stationary cycles.")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", type=Path, help="Output folder, default results/advisor/<project>")
     return p
@@ -55,7 +63,7 @@ def pick(value, default):
 
 
 def plan_from_args(a):
-    demo = a.project == "demo" and not a.snapshot
+    demo = a.project == "demo" and not a.snapshot and not a.network
     if not demo and (a.capacity is None or a.pool_pct is None):
         raise ValueError("Specify --capacity and --pool-pct for non-demo runs.")
     components = present(a.watts_per_mh, a.electricity_kwh, a.rent)
@@ -76,15 +84,17 @@ def plan_from_args(a):
                      energy_per_mh_h=energy, rent_per_mh_h=a.rent or 0)
     else:
         cost = pick(a.unit_cost, 36.)
-    return Plan(pick(a.capacity, 100.), cost, pick(a.pool_pct, 2.), a.start_cost,
-                a.minutes, a.steps, a.seed), costs
+    return Plan(pick(a.capacity, max(a.loads) if a.loads else 100.), cost, pick(a.pool_pct, 2.),
+                a.start_cost, a.minutes, len(a.loads) if a.loads else (1 if a.capacity_step is not None else a.steps), a.seed), costs
 
 
 def market_from_args(a):
     coin_inputs = present(a.subsidy, a.tx_fee_coins, a.usd_per_coin, a.ticker)
     if a.snapshot or a.project == "bch":
-        if present(a.name, a.daa, a.tau, a.half_life, a.ema_window, a.background, a.current,
-                   a.work_hashes, a.difficulty, a.hashes_per_diff, a.reward_usd) or coin_inputs:
+        settings = [getattr(a, option) for option, _, _ in RULES.values() if option]
+        if (present(a.name, a.network, a.daa, a.tau, a.background, a.current, a.work_hashes,
+                    a.difficulty, a.hashes_per_diff, a.reward_usd, *settings)
+                or a.xcb_parent_uncles or coin_inputs):
             raise ValueError("Do not mix a saved or live market with manual network or reward fields.")
         if a.snapshot:
             if a.project != "demo":
@@ -92,22 +102,22 @@ def market_from_args(a):
             return Market(**json.loads(a.snapshot.read_text(encoding="utf-8-sig")))
         return bch_market()
 
-    demo = a.project == "demo"
-    if not demo and (not a.name or not a.daa or a.tau is None or a.background is None):
+    rule = rule_from_args(a)
+    demo = a.project == "demo" and not a.network
+    if not demo and a.background is None:
+        raise ValueError("Supply --background in MH/s excluding the proposed capacity.")
+    if a.project == "custom" and not a.network and (not a.name or not a.daa or a.tau is None):
         raise ValueError("Custom networks need --name, --daa, --tau and --background.")
-    tau, bg = pick(a.tau, 60.), pick(a.background, 100.)
-    if tau <= 0:
-        raise ValueError("--tau must be positive.")
-    daa = a.daa or "asert"
-    if daa == "asert":
-        if a.ema_window is not None or (not demo and a.half_life is None):
-            raise ValueError("ASERT requires --half-life in seconds.")
-        parameter = pick(a.half_life, 1800.)
-    else:
-        if a.ema_window is None or a.half_life is not None:
-            raise ValueError("EMA requires --ema-window in blocks.")
-        parameter = a.ema_window
+    if not a.network and (not demo or rule.daa == "ema"):
+        option = RULES[rule.daa][0]
+        if option and getattr(a, option) is None:
+            raise ValueError(f"Supply --{option.replace('_', '-')} for {rule.daa}.")
+    tau, bg = rule.tau, pick(a.background, 100.)
     source = {"mode": "demo" if demo else "manual"}
+    if a.network:
+        source.update(network=a.network, protocol_url=rule.protocol_url)
+    if rule.daa == "cryptore":
+        source.update(xcb_parent_uncles=a.xcb_parent_uncles)
     if a.difficulty is not None:
         if not a.hashes_per_diff or a.hashes_per_diff <= 0:
             raise ValueError("Specify the project's --hashes-per-diff conversion.")
@@ -139,8 +149,8 @@ def market_from_args(a):
         reward = pick(a.reward_usd, 100.)
     else:
         raise ValueError("A custom chain needs reward inputs.")
-    return Market(a.name or f"{daa.upper()} demo",
-                  bg, current, tau, reward, daa, parameter, source)
+    name = a.name or (rule.title if a.network else f"{rule.daa.upper()} demo")
+    return Market(name, bg, current, tau, reward, rule.daa, rule.parameter, source)
 
 
 def main():
@@ -149,10 +159,12 @@ def main():
     try:
         plan, costs = plan_from_args(a)
         m = market_from_args(a)
-        result = recommend(m, plan)
+        result = recommend(m, plan, a.threshold_grid, loads=a.loads,
+                           effective_budget=a.effective_budget, capacity_step=a.capacity_step)
         result["cost_inputs"] = costs
-        result["mode"] = "snapshot" if a.snapshot else a.project
-        out = a.out or Path("results") / "advisor" / result["mode"]
+        result["mode"] = "snapshot" if a.snapshot else "network" if a.network else a.project
+        folder = f"network-{a.network}" if a.network else result["mode"]
+        out = a.out or Path("results") / "advisor" / folder
         write_report(out, result)
     except (ValueError, KeyError, TypeError, OSError, ArithmeticError) as error:
         cli.error(f"Could not complete analysis. {error}")
@@ -164,6 +176,18 @@ def main():
             continue
         print(key, f"{row['mh']:.7g} MH/s, {field}={row[field]:.8g} {unit}",
               f"entry={row['entry']:.8g}, exit={row['exit']:.8g}" if row.get("entry") else "")
+    peak = (result["long"] or result["by_load"][-1])["mh"]
+    selected = next(c for c in result["capacity"] if c["mh"] == peak)
+    cm, pm = selected["cm_break_even_mh"], selected["pm_max_effective_mh"]
+    print(f"Peak {peak:g} MH/s, installed {plan.capacity:g} MH/s, "
+          f"network maximum {selected['network_limit_mh']:g} MH/s")
+    print("CM break-even", "no finite limit" if cm is None else
+          f"{cm:.6g} MH/s added" if cm else "no positive range")
+    print("Highest profitable pulse tested", f"{pm:.6g} effective MH/s" if pm else "none")
+    for row in result["capacity_choices"]:
+        if row["mh"] == peak and row["role"] in ("A", "B"):
+            print(f"{row['role']}  H_in={row['entry']:.8g}  H_out={row['exit']:.8g}  "
+                  f"H_eff={row['effective_mh']:.7g} MH/s  net={row['net_h']:.7g} USD/h")
     print(out.resolve() / "report.html")
 
 

@@ -1,100 +1,275 @@
 <style>
 #map-image[hidden]{display:none}
-.maphead{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}
-.maphead select{padding:7px 12px;background:#fff;color:#153e4e;border:1px solid #a2bdc3;border-radius:6px;margin-left:6px}
-.mapbody{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(330px,1fr);gap:20px;align-items:center}
+.maphead,.manual{display:flex;justify-content:space-between;gap:10px;align-items:center;flex-wrap:wrap}
+#cap-control,#explorer label{font-weight:600;font-size:14px}
+#cap-load,#explorer select,#csv,#choose{padding:6px 10px;background:white;color:#153e4e;border:1px solid #a2bdc3;border-radius:6px}
+#explorer select{margin-left:6px}
+#callout{background:#eff7f5;border-left:4px solid #087c69;padding:12px 16px;color:#163749}
+#policies{font-size:13.5px}
+#policies th{line-height:1.4;color:#42626f;font-weight:600}
+#policies td:first-child,#policies th:first-child{text-align:left}
+#policies td:nth-child(2),#policies td:nth-child(3){font-weight:700}
+#policies td:nth-child(6),#policies td:nth-child(9){font-weight:700;color:#087461}
+#choices tr{cursor:pointer}
+#choices button{padding:0 5px;margin:0;background:none;color:#153e4e;font-weight:600}
+#choices tr.chosen{background:#dcf3ed;box-shadow:inset 4px 0 #0b7366}
+#choices tr:hover{background:#eef8f6}
+#explorer sub{line-height:0}
+#explorer button:focus-visible,#explorer select:focus-visible,#floor:focus-visible{outline:3px solid #339487;outline-offset:2px}
+#explorer .note{font-size:14px}
+.mapbody{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(330px,1fr);gap:28px;align-items:start;margin-top:16px}
 #tiles{display:block;width:100%;max-width:650px;margin:auto;font:11px 'Segoe UI',sans-serif;fill:#405f70}
 #tiles [role=button]{cursor:pointer;outline:none}
-#tiles [aria-pressed=true] rect{stroke:#e6ad30;stroke-width:2.7}
-#tiles [role=button]:focus-visible rect,#tiles [role=button]:hover rect{stroke:#172f43;stroke-width:2.7}
+#tiles [aria-pressed=true] rect{stroke:#ffbe29;stroke-width:2.7}
+#tiles [role=button]:focus-visible rect,#tiles [role=button]:hover rect{stroke:#172f43;stroke-width:2.5}
 #tiles text{pointer-events:none}
 #inspector{background:#eff6f6;border-radius:10px;padding:16px 19px;font-variant-numeric:tabular-nums}
-#inspector h3{font-size:22px;margin-bottom:0}
-#metrics{display:grid;grid-template-columns:1fr auto;margin:12px 0 0;gap:4px 8px;font-size:14px}
-#metrics dd{margin:0;font-weight:600;text-align:right}
-#gradient{height:12px;border-radius:3px;margin:14px 0 2px}
-#ticks{display:flex;justify-content:space-between;color:#4b6773;font-size:13px;position:relative}
-#ticks span:nth-child(2){position:absolute;left:50%;transform:translateX(-50%)}
-#choices{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 10px}
-#choices button{padding:6px 10px;margin:0;background:#e8f1f1;font-size:14px}
-#choices button[aria-pressed=true]{background:#0b7366}
-#inspector.loss h3{color:#9d352a}
-@media(max-width:870px){.mapbody{grid-template-columns:1fr;gap:8px}}
-@media print{#explorer{display:none}#map-image{display:block!important}}
+#floor{width:100%;accent-color:#087c69;margin:10px 0 0}
+#pct{font-weight:bold;color:#087c69;font-size:17px}
+#choose,#csv{font-size:14px;margin:4px 0}
+.manual{justify-content:flex-start;margin:12px 0}
+#metrics{display:grid;grid-template-columns:1fr 1fr;gap:10px 18px;margin:12px 0;padding:12px 0;border-block:1px solid #c4dcda}
+#metrics span{display:block;font-size:13px;color:#4b6773}
+#metrics b{font-size:clamp(16px,1.5vw,22px);overflow-wrap:anywhere}
+#metrics .loss{color:#9d352a}
+.bar{height:10px;border-radius:4px;overflow:hidden;background:#b9cdd9;margin:10px 0 4px}
+#work{background:#087c69;height:100%}
+#gradient{height:11px;border-radius:3px;margin:6px 0 2px}
+#ticks{display:flex;justify-content:space-between;color:#4b6773;font-size:13px}
+#hover{display:block;min-height:2em}
+@media(max-width:870px){.mapbody{grid-template-columns:1fr;gap:8px}#policies :is(th,td):first-child{position:sticky;left:0;background:white}}
+@media print{.mapbody,#csv,#load{display:none}#map-image{display:block!important}#policies :is(th,td){font-size:9px;padding:2px}}
 </style>
 <div id="explorer" hidden>
-<div class="maphead"><h3>Restart and exit thresholds</h3>
-<label for="load">Added hash rate <select id="load"></select></label></div>
-<p>Choose a hash rate, then hover over a cell to preview it. Click to keep a pair selected.
-Thresholds use the implied hash rate D/τ after each block.</p>
-<div class="mapbody">
-<svg viewBox="0 0 586 566" id="tiles" role="group" aria-label="Pulse net income by restart and exit threshold"></svg>
-<div>
-<div id="inspector" aria-live="polite">
-<small id="pair"></small><h3 id="net"></h3><small id="margin"></small>
-<dl id="metrics"></dl></div>
-<div id="gradient"></div><div id="ticks"></div>
-<p><b id="top-label"></b></p><div id="choices"></div>
+<div class="maphead"><h2>Restart and exit thresholds</h2>
+<label>Added hash rate <select id="load"></select></label></div>
+<p>After each block, start when the implied network hash rate D/τ falls below <b>H<sub>in</sub></b>.
+Stop when it reaches or exceeds <b>H<sub>out</sub></b>. Keep the previous state between thresholds.</p>
+<div class="maphead"><h3 id="top-label"></h3><button id="csv">Download recommendation table</button></div>
+<p id="callout"></p>
+<div class="scroll"><table id="policies" aria-label="Pulse choices by entry and exit threshold">
+<thead><tr><th>Choose a policy</th><th>H<sub>in</sub><br><span class="unit"></span></th><th>H<sub>out</sub><br><span class="unit"></span></th>
+<th>On / off<br>min</th><th>Cycle<br>min</th><th>Net<br>per cycle</th><th>Net / MH/s<br>per cycle</th><th>Net<br>per hour</th>
+<th>Net / MH/s<br>per hour</th><th>Return<br>on cost</th><th>Starts<br>per hour</th><th>Solo loss<br>per cycle</th></tr></thead>
+<tbody id="choices"></tbody></table></div>
+<p class="note" id="rule">Select a row to inspect it. Highest hourly net maximizes pulse net income at this load.
+Balanced, Fewer starts and Long cycles minimize starts while keeping at least 99%, 95% and 90% of that net income.
+Repeated pairs appear once. Amounts are in USD. Each cycle includes mining and recovery.</p>
 <small id="reference"></small>
+<div class="mapbody">
+<div>
+<div class="maphead"><label for="metric">Heatmap metric</label>
+<select id="metric"><option value="net_h">Net per hour</option><option value="net_per_mh_h">Net / MH/s per hour</option>
+<option value="effective_mh">Effective hash rate</option><option value="net_per_effective_mh_h">Net / effective MH/s per hour</option>
+<option value="gain_h">Gain over equal-rate CM per hour</option><option value="net_cycle">Net per cycle</option><option value="net_cycle_per_mh">Net / MH/s per cycle</option>
+<option value="roi_pct">Return on cost (%)</option></select></div>
+<svg viewBox="0 0 586 566" id="tiles" role="group" aria-label="Pulse returns by entry and exit threshold"></svg>
+<div id="gradient"></div><div id="ticks"></div>
+<small id="hover"></small>
+<small>Click a cell or use the arrow keys. Gold outlines the selection. ★ marks the best positive hourly net.
+Dots mark pairs within 1% of that net. Gray cells lack an estimate. White cells have H<sub>in</sub> ≥ H<sub>out</sub>.</small>
+</div>
+<div id="inspector">
+<div class="maphead"><label for="floor">Minimum hourly net retained</label><output id="pct" for="floor"></output></div>
+<input type="range" id="floor" min="80" max="100" step="0.1" value="99">
+<div class="maphead"><small>80%</small><button id="choose">Find the fewest starts</button><small>100%</small></div>
+<div class="manual"><label>H<sub>in</sub> <select id="hin" aria-label="Entry threshold"></select></label>
+<label>H<sub>out</sub> <select id="hout" aria-label="Exit threshold"></select></label><small class="unit"></small></div>
+<div aria-live="polite"><small id="status"></small><div id="metrics"></div></div>
+<div id="details">
+<div class="maphead"><b id="time"></b><span id="starts"></span></div>
+<div class="bar"><div id="work"></div></div>
+<div class="maphead"><small id="on"></small><small id="off"></small></div>
+<p class="note" id="account"></p><p class="note" id="risk"></p><small id="margin"></small>
+</div>
 </div></div>
-<small>★ Best positive pulse at this load &nbsp; · &nbsp; ● Within 1% of that return &nbsp; · &nbsp; Gray means too few cycles.
-White cells have restart ≥ exit. The color scale updates with the load. All rates include idle time.</small>
+<p class="note">Per-unit figures use peak MH/s unless labeled effective. Effective rates include recovery time. Hourly rates include recovery.
+Return on cost divides cycle net by running and startup costs. A dash means the estimate is unavailable.
+Solo loss measures how often a single cycle loses money when block wins are sampled.</p>
 </div>
 <script>
 (() => {
   const el = id => document.getElementById(id);
+  const text = (id, value) => el(id).textContent = value;
   const data = JSON.parse(el('grid-data').textContent);
-  const load = el('load'), svg = el('tiles');
-  const fmt = x => Math.abs(x) >= 1e7 || (x && Math.abs(x) < .0001) ? x.toExponential(4)
-    : x.toLocaleString('en-US', Math.abs(x) < 1 ? {maximumSignificantDigits:4} : {maximumFractionDigits:2});
-  data.layers.forEach((l,i) => load.add(new Option(fmt(l.mh)+' MH/s', i)));
+  const load = el('load'), svg = el('tiles'), metric = el('metric');
+  const fmt = (v, digits=2) => v == null ? '—' : Math.abs(v)>=1e7 || (v && Math.abs(v)<10**-digits)
+    ? v.toExponential(3) : v.toLocaleString('en-US',{minimumFractionDigits:digits,maximumFractionDigits:digits});
+  const pct = v => v == null ? '—' : fmt(v)+'%';
+  const same = (a,b) => a.entry===b.entry && a.exit===b.exit;
+  const options = (select, values, label) => select.replaceChildren(...values.map(v=>new Option(label(v),v)));
+  data.layers.forEach((l,i) => load.add(new Option(l.mh.toLocaleString('en-US',{maximumSignificantDigits:10})+' MH/s', i)));
   load.value = data.default;
+  const capLoad = el('cap-load'), panels = document.querySelectorAll('.capacity-panel');
+  for (const option of load.options) capLoad.add(new Option(option.text,option.value));
+  el('cap-control').hidden = data.layers.length < 2;
+  capLoad.onchange = () => { load.value = capLoad.value; draw(); };
 
   function draw() {
+    capLoad.value=load.value;
+    panels.forEach((node,i)=>node.hidden=i!==Number(load.value));
     const layer = data.layers[load.value];
-    const {levels, labels, unit, cells, top, lo, hi} = layer;
+    const {levels,labels,unit,cells,picks,always} = layer;
     const n = levels.length-1, size = 477/n;
     const label = v => labels[levels.indexOf(v)];
-    const pair = c => label(c.entry)+' / '+label(c.exit);
+    const pair = c => label(c.entry)+' → '+label(c.exit)+' '+unit;
     const x = v => 83 + levels.indexOf(v)*size;
     const y = v => 12 + (n-levels.indexOf(v))*size;
-    const tiles = new Map();
+    const tiles = new Map(), rows = cells.filter(c=>c.net_h!=null);
+    for (const button of panels[load.value].querySelectorAll('button[data-role]')) {
+      button.onclick=()=>{
+        const ref=layer.references.find(r=>r.role===button.dataset.role);
+        pin(lookup(ref),ref.role+' · '+ref.purpose);
+        el('inspector').scrollIntoView({block:'center'});
+      };
+    }
+    const best = picks[0], balanced = picks.find(p=>p.floor_pct===99);
+    const compare = data.mode!=='pulse' || !best || best.net_h<=always;
+    const lookup = p => rows.find(c=>same(c,p));
+    const floor = el('floor'), hin = el('hin'), hout = el('hout');
     let pinned;
     svg.replaceChildren();
     el('choices').replaceChildren();
-    el('top-label').textContent = top.length ? 'Top pulse pairs · restart / exit ('+unit+')' : 'No eligible pulse settings';
-    el('reference').textContent = 'Always on at this load earns '+fmt(layer.always)+' USD/h. Staying idle earns 0 USD/h.';
-    el('gradient').style.background = lo===hi ? '#dae1e6' : 'linear-gradient(to right,'+layer.gradient.join(',')+')';
-    el('ticks').innerHTML = '<span>'+fmt(lo)+' USD/h</span><span>'+(lo<0 && hi>0?'0':'')+'</span><span>'+fmt(hi)+' USD/h</span>';
+    document.querySelectorAll('#explorer .unit').forEach(s=>s.textContent=unit);
+    text('top-label',compare ? 'Pulse comparisons only' : 'Recommended thresholds');
+    text('reference','Always on at this load earns '+fmt(always)+' USD/h. Staying idle earns 0 USD/h. '+
+         rows.length.toLocaleString('en-US')+' of '+cells.length.toLocaleString('en-US')+' displayed threshold pairs qualify.'+
+         (layer.total_levels>levels.length?' This interactive grid shows '+levels.length+' of '+layer.total_levels+
+          ' levels. The slider searches visible pairs. The capacity plot, rankings and heatmap.csv use all tested levels.':''));
+    el('policies').hidden=el('rule').hidden=el('csv').hidden=!best;
+    floor.disabled=el('choose').disabled=!best;
+    hin.disabled=hout.disabled=!rows.length;
+    if (!best) {
+      text('callout',(rows.length?'No tested pulse has positive net income at this load. ':'No threshold pair qualified at this load. ')+
+           (always>0?'Continuous operation is profitable here.':'Staying idle earns at least as much.'));
+    } else if (compare) {
+      text('callout','The following pairs compare pulse returns at the selected load. '+
+           (data.mode==='always'?'Continuous mining wins across all tested loads.':'Continuous mining matches or beats these pulses at this load.'));
+    } else if (balanced && balanced.status==='candidate') {
+      el('callout').innerHTML='<b>Balanced choice &nbsp; '+pair(balanced)+'</b> &nbsp; Earns '+fmt(balanced.net_cycle)+
+        ' USD per cycle and '+fmt(balanced.net_per_mh_h,4)+' USD per MH/s per hour. It keeps '+pct(balanced.retained_pct)+
+        ' of the best hourly net with '+fmt(100*(1-balanced.starts_h/best.starts_h),1)+'% fewer starts.';
+    } else {
+      text('callout','Highest hourly net at this load is '+fmt(best.net_h)+' USD/h with '+pair(best)+
+           '. Compare the hourly rate and switching frequency before selecting a pair.');
+    }
+    picks.forEach((p,i)=>{
+      const tr=el('choices').insertRow();
+      const b=document.createElement('button');
+      b.textContent=(i+1)+'  '+p.choice+(p.status==='comparison' && !compare?' (comparison)':'');
+      tr.insertCell().append(b);
+      for (const value of [label(p.entry),label(p.exit),fmt(p.on_min)+' / '+fmt(p.wait_min),fmt(p.cycle_min),
+           fmt(p.net_cycle),fmt(p.net_cycle_per_mh,4),fmt(p.net_h),fmt(p.net_per_mh_h,4),
+           pct(p.roi_pct),fmt(p.starts_h),pct(p.solo_loss_pct)]) tr.insertCell().textContent=value;
+      tr.onclick=()=>pin(lookup(p),p.choice,p.floor_pct);
+    });
+    el('csv').onclick=()=>{
+      const fields=data.fields;
+      const lines=[fields.join(','), ...picks.map(p=>fields.map(k=>p[k]).join(','))];
+      const url=URL.createObjectURL(new Blob([lines.join('\r\n')],{type:'text/csv;charset=utf-8'}));
+      const link=document.createElement('a');
+      link.href=url;
+      link.download='recommendations-'+layer.mh+'-mhs.csv';
+      link.click();
+      setTimeout(()=>URL.revokeObjectURL(url),10000);
+    };
+    const entries=[...new Set(rows.map(c=>c.entry))].sort((a,b)=>a-b);
+    options(hin,entries,label);
+    hout.replaceChildren();
 
-    function show(c) {
+    function preview(c) {
+      text('hover',c ? pair(c)+' · Net per cycle '+fmt(c.net_cycle)+' USD · Net / MH/s per hour '+
+          fmt(c.net_per_mh_h,4)+' USD' : 'No estimate for this pair.');
+    }
+    function pin(c,source='Manual selection',minimum) {
+      if (minimum!=null) floor.value=minimum;
+      text('pct',best ? (+floor.value).toFixed(1)+'%' : '—');
+      el('details').hidden=!c;
       el('metrics').replaceChildren();
-      el('inspector').classList.toggle('loss', !!c && c.net_h<0);
       if (!c) {
-        el('pair').textContent = 'Too few complete cycles';
-        el('net').textContent = 'Estimate unavailable';
-        el('margin').textContent = 'Compare the continuous and idle alternatives.';
+        text('status','No eligible pair. Compare continuous mining and staying idle.');
+        preview(null);
         return;
       }
-      el('pair').textContent = 'Restart below '+label(c.entry)+'   /   Exit at or above '+label(c.exit)+' '+unit;
-      el('net').textContent = fmt(c.net_h)+' USD/h net';
-      el('margin').textContent = 'Approx. 95% Monte Carlo error ± '+fmt(c.half95)+' USD/h';
-      const metrics = [
-        ['Net per MH/s',fmt(c.net_per_mh_h)+' USD/h'],
-        ['Mean active time',fmt(c.on_min)+' min'],['Mean wait',fmt(c.wait_min)+' min'],
-        ['Active share',fmt(c.duty*100)+'%'],['Starts per hour',fmt(c.starts_h)],
-        ['Change vs. always on',fmt(c.net_h-layer.always)+' USD/h']
-      ];
-      el('metrics').innerHTML = metrics.map(([k,v])=>'<dt>'+k+'</dt><dd>'+v+'</dd>').join('');
-    }
-    function pin(c) {
-      pinned=c;
-      for (const [row,node] of tiles) {
-        node.setAttribute('aria-pressed',row===c);
-        node.setAttribute('tabindex',row===c?'0':'-1');
+      if (pinned) {
+        tiles.get(pinned).setAttribute('aria-pressed',false);
+        tiles.get(pinned).setAttribute('tabindex',-1);
       }
-      for (const b of el('choices').children) b.setAttribute('aria-pressed',b.textContent===pair(c));
-      show(c);
+      pinned=c;
+      const g=tiles.get(c);
+      g.setAttribute('aria-pressed',true);
+      g.setAttribute('tabindex',0);
+      hin.value=c.entry;
+      options(hout,rows.filter(r=>r.entry===c.entry).map(r=>r.exit).sort((a,b)=>a-b),label);
+      hout.value=c.exit;
+      Array.from(el('choices').rows).forEach((tr,i)=>{
+        const chosen=same(c,picks[i]);
+        tr.classList.toggle('chosen',chosen);
+        tr.querySelector('button').setAttribute('aria-pressed',chosen);
+      });
+      const p=picks.find(p=>same(p,c)) || layer.references.find(p=>same(p,c));
+      text('status',source+' · '+pair(c)+(best && c.net_h>0?' · '+pct(100*c.net_h/best.net_h)+' of peak hourly net':'')+
+           (compare || c.net_h<=Math.max(0,always)?' · Comparison only':''));
+      const metrics=[
+        ['Effective MH/s',c.effective_mh,4],['Total average MH/s',c.total_effective_mh,4],
+        ['Net / effective MH/s per hour',c.net_per_effective_mh_h,5],['Gain over equal-rate CM / h',c.gain_h,4],
+        ['Net per cycle',c.net_cycle,2],['Net per hour',c.net_h,2],
+        ['Net / peak MH/s per cycle',c.net_cycle_per_mh,4],['Net / MH/s per hour',c.net_per_mh_h,4],
+        ['Gross / MH/s per hour',c.gross_per_mh_h,4],['Return on cost',c.roi_pct,2,'%']
+      ];
+      el('metrics').innerHTML=metrics.map(([k,v,d,s])=>'<div><span>'+k+'</span><b class="'+(v<0?'loss':'')+'">'+
+        (s?pct(v):fmt(v,d))+'</b></div>').join('');
+      text('time',fmt(c.cycle_min)+' min per cycle');
+      text('starts',fmt(c.starts_h)+' starts/h');
+      el('work').style.width=100*c.duty+'%';
+      text('on','Active '+fmt(c.on_min)+' min');
+      text('off','Recovery '+fmt(c.wait_min)+' min');
+      text('account','Per cycle in USD · Gross '+fmt(c.gross_cycle)+' · Pool fee '+fmt(c.pool_cycle)+
+           ' · Running cost '+fmt(c.running_cycle)+' · Startup '+fmt(c.startup_cycle));
+      text('risk',p ? 'Loss per cycle · Solo '+pct(p.solo_loss_pct)+' · Proportional '+pct(p.share_loss_pct)+
+           ' · '+p.loss_cycles.toLocaleString('en-US')+' complete cycles' : 'Loss rates are sampled for the listed choices only.');
+      const estimate=c.half95==null?'ASERT steady-state estimate.':'Approx. 95% error ± '+fmt(c.half95)+' USD/h.';
+      text('margin',estimate+(p?' Independent replay '+fmt(p.replay_net_h)+' ± '+fmt(p.replay_half95)+' USD/h.':''));
+      preview(c);
+    }
+    function suggest() {
+      if (!best) return;
+      const target=best.net_h*(+floor.value/100);
+      const r=rows.filter(c=>c.net_h>=target).sort((a,b)=>a.starts_h-b.starts_h ||
+          b.net_h-a.net_h || a.entry-b.entry || a.exit-b.exit)[0];
+      pin(r,'Fewest starts at this floor',floor.value);
+    }
+    floor.oninput=el('choose').onclick=suggest;
+    hin.onchange=()=>{
+      const list=rows.filter(c=>c.entry===+hin.value);
+      pin(list.reduce((a,b)=>Math.abs(a.exit-pinned.exit)<=Math.abs(b.exit-pinned.exit)?a:b));
+    };
+    hout.onchange=()=>pin(rows.find(c=>c.entry===+hin.value && c.exit===+hout.value));
+
+    function paint() {
+      const field=metric.value;
+      const units={effective_mh:'MH/s',gain_h:'USD/h',net_per_effective_mh_h:'USD per effective MH/s/h',net_h:'USD/h',net_per_mh_h:'USD per MH/s/h',net_cycle:'USD/cycle',
+                   net_cycle_per_mh:'USD per MH/s/cycle',roi_pct:'%'};
+      const values=rows.map(c=>c[field]).filter(Number.isFinite);
+      const lo=Math.min(0,...values), hi=Math.max(0,...values);
+      const stops=layer.gradient;
+      el('gradient').style.background=lo===hi?'#dae1e6':'linear-gradient(to right,'+stops.join(',')+')';
+      el('ticks').innerHTML=values.length ? '<span>'+fmt(lo)+'</span><span>'+(lo<0 && hi>0?'0 · ':'')+
+          units[field]+'</span><span>'+fmt(hi)+'</span>' : '<span>Metric unavailable</span>';
+      for (const [c,g] of tiles) {
+        const v=c[field];
+        let fill=c.fill;
+        if (v==null) fill='#dae1e6';
+        else if (lo!==hi && !['net_h','net_per_mh_h'].includes(field)) {
+          const frac=lo<0 && hi>0 ? .5+(v<0?v/-lo:v/hi)*.5 : (v-lo)/(hi-lo);
+          const k=Math.max(0,Math.min(stops.length-1,frac*(stops.length-1)));
+          const i=Math.min(stops.length-2,Math.floor(k));
+          const rgb=hex=>hex.slice(1).match(/../g).map(x=>parseInt(x,16));
+          const a=rgb(stops[i]), b=rgb(stops[i+1]);
+          fill='rgb('+a.map((x,j)=>Math.round(x+(k-i)*(b[j]-x))).join(',')+')';
+        }
+        g.firstChild.setAttribute('fill',fill);
+      }
     }
     function add(tag,attrs,text='',parent=svg) {
       const node=document.createElementNS('http://www.w3.org/2000/svg',tag);
@@ -103,17 +278,18 @@ White cells have restart ≥ exit. The color scale updates with the load. All ra
       parent.append(node);
       return node;
     }
+    const width=n>30?size+.02:size-1;
     for (const c of cells) {
       const g=add('g',{transform:'translate('+x(c.entry)+' '+y(c.exit)+')'});
-      add('rect',{width:size-1,height:size-1,fill:c.fill},'',g);
+      add('rect',{width,height:width,fill:c.fill},'',g);
       if (c.net_h===null) continue;
-      if (c.mark) add('text',{x:(size-1)/2,y:size/2+4,'text-anchor':'middle',
-        fill:c.mark==='★'?'#ffcb55':'white','font-size':c.mark==='★'?17:11},c.mark,g);
+      if (c.mark) add('text',{x:width/2,y:size/2+(c.mark==='★'?4:Math.min(4,size/6)),'text-anchor':'middle',
+        fill:c.mark==='★'?'#ffcb55':'white','font-size':c.mark==='★'?14:Math.min(11,size*.6)},c.mark,g);
       tiles.set(c,g);
       g.setAttribute('role','button');
       g.setAttribute('aria-label','Restart below '+label(c.entry)+', exit at '+label(c.exit)+' '+unit+', '+fmt(c.net_h)+' USD per hour');
-      g.onpointerenter=()=>show(c);
-      g.onpointerleave=()=>show(pinned);
+      g.onpointerenter=()=>preview(c);
+      g.onpointerleave=()=>preview(pinned);
       g.onclick=()=>pin(c);
       g.onkeydown=e=>{
         if (e.key==='Enter' || e.key===' ') {e.preventDefault(); pin(c); return;}
@@ -127,21 +303,18 @@ White cells have restart ≥ exit. The color scale updates with the load. All ra
         }
       };
     }
-    for (let i=0;i<n;i++) {
+    const skip=Math.ceil(n/18);
+    for (let i=0;i<n;i+=skip) {
       add('text',{x:76,y:y(levels[i+1])+size/2+3,'text-anchor':'end'},labels[i+1]);
       add('text',{transform:'translate('+(x(levels[i])+size/2)+' 500) rotate(-60)','text-anchor':'end'},labels[i]);
     }
-    add('text',{'text-anchor':'middle',x:320,y:559,'font-size':14},'Restart below ('+unit+')');
-    add('text',{'text-anchor':'middle',transform:'translate(15 252) rotate(-90)','font-size':14},'Exit at or above ('+unit+')');
-    for (const row of top) {
-      const c=cells.find(r=>r.entry===row.entry && r.exit===row.exit);
-      const button=document.createElement('button');
-      button.textContent=pair(c);
-      button.onclick=()=>pin(c);
-      el('choices').append(button);
-      if (!pinned) pinned=c;
-    }
-    if (pinned) pin(pinned); else show(null);
+    add('text',{'text-anchor':'middle',x:320,y:559,'font-size':14},'Entry threshold  Hᵢₙ  ('+unit+')');
+    add('text',{'text-anchor':'middle',transform:'translate(15 252) rotate(-90)','font-size':14},'Exit threshold  Hₒᵤₜ  ('+unit+')');
+    metric.onchange=paint;
+    paint();
+    const initial=compare?best:(balanced?.status==='candidate'?balanced:best);
+    if (initial) pin(lookup(initial),initial.choice,initial.floor_pct);
+    else pin(layer.top.length?lookup(layer.top[0]):null,'Highest pulse net',99);
   }
   load.onchange=draw;
   draw();
