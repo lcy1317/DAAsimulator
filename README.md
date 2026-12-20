@@ -83,7 +83,7 @@ summary, rows = sim.run_many(num_processes=1)
 
 ## Compare effective capacity and policy choices
 
-Invoke the repository skill as `$pluse-mining-adviser`. It first resolves a network, custom DAA or saved snapshot, then collects missing economic inputs. It uses English throughout. Every returns report includes the following capacity analysis.
+Invoke the repository skill as `$pulse-mining-adviser`. It first resolves a network, custom DAA or saved snapshot, then collects missing economic inputs. It uses English throughout. Every returns report includes the following capacity analysis.
 
 - **Physical capacity.** `--capacity` is the installed CSP maximum in MH/s. The maximum network total is the background plus installed capacity. When testing a smaller peak, the active total is the background plus that dispatch.
 - **Effective rate.** Each dot is one qualified H_in / H_out pair. Its average added rate is `H_eff = peak × active time / (active time + recovery time)`. Add the background for the average network total. The chart plots hourly net divided by the nominal gross hourly network reward. The slopes from the origin measure normalized net per effective MH/s. Vertical segments show the difference from continuous mining at the same average rate.
@@ -113,7 +113,7 @@ Open `report.html` to switch peak loads and select A, B or PM in the threshold h
 
 ## Estimate dispatch sizes and revenue
 
-The repository includes the [Pluse Mining Adviser skill](.agents/skills/pluse-mining-adviser/SKILL.md) and a command-line advisor. Run a hypothetical example or change the available hash rate and costs.
+The repository includes the [Pulse Mining Adviser skill](.agents/skills/pulse-mining-adviser/SKILL.md) and a command-line advisor. Run a hypothetical example or change the available hash rate and costs.
 
 ```bash
 python -m simulator.advisor

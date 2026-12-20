@@ -1,0 +1,4 @@
+interface:
+  display_name: "Pulse Mining Adviser"
+  short_description: "Compare pulse mining returns and effective hash capacity"
+  default_prompt: "Use $pulse-mining-adviser to identify my network or difficulty settings and produce an English report with effective hash rates, total capacity, A/B thresholds, the matched continuous curve, a heatmap and cycle returns."

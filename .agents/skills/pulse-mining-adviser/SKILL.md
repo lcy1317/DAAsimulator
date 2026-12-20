@@ -1,9 +1,9 @@
 ---
-name: pluse-mining-adviser
+name: pulse-mining-adviser
 description: "Run DAAsimulator for pulse mining, effective hash rate, network capacity, Figure 8 or Figure 11 allocation curves, and matched continuous mining. Choose a network, DAA or custom parameters. Use for Quantus, Pearl, Bitcoin, Monero, Kryvon, Core Blockchain (XCB), BCH, ASERT, WTEMA, QPoW, Cryptore, epoch, LWMA, EMA or DigiShield simulations. Produce English mining reports with fees, prices, hash rate sizing, H_in and H_out choices, net cycle returns and heatmaps."
 ---
 
-# Pluse Mining Adviser
+# Pulse Mining Adviser
 
 **Use English throughout, even when the request is in another language.** Apply this to questions, progress updates, recommendations, tables, charts, legends, captions, exports and the final answer. Preserve project names, tickers, units and original URLs.
 
